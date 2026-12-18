@@ -2,6 +2,7 @@
 """Verify native MMX/RCC clock/reset, PCIe, networking and optional ASI."""
 import argparse
 import hashlib
+import ipaddress
 import json
 from pathlib import Path
 import re
@@ -635,6 +636,7 @@ def verify_native_asi(mmx, rcc, captured, log, rcc_log, timeout, *,
 
 
 def verify_interface(log, interface, address):
+    broadcast = str(ipaddress.IPv4Interface(f"{address}/24").network.broadcast_address)
     headers = list(re.finditer(
         rb"(?m)(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]+): "
         rb"flags=[0-9a-f]+<([^>\r\n]+)> mtu ([0-9]+)\r*$", log))
@@ -645,7 +647,8 @@ def verify_interface(log, interface, address):
         end = headers[index + 1].start() if index + 1 < len(headers) else len(log)
         # Native serial diagnostics can precede an intact ifconfig field.
         if re.search(rb"(?m)(?:^|[ \t])inet " + re.escape(address.encode()) +
-                     rb" netmask 0xffffff00 broadcast 10\.0\.0\.255\r*$",
+                     rb" netmask 0xffffff00 broadcast " +
+                     re.escape(broadcast.encode()) + rb"\r*$",
                      log[header.end():end]):
             return
     raise RuntimeError(f"Native {interface} is not running at {address}")

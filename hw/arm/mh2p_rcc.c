@@ -1108,6 +1108,11 @@ static void rcc_dsp1_control(MH2PRCCMachineState *s)
     s->dsp1_reset_status |= old & ~s->dsp1_reset_asserted;
 }
 
+static void rcc_dsp1_reset_complete(void *opaque)
+{
+    rcc_dsp1_control(opaque);
+}
+
 static void rcc_ipu1_control(MH2PRCCMachineState *s)
 {
     bool clock = (s->ipu1_clkctrl & 1) &&
@@ -7649,7 +7654,8 @@ static void rcc_init(MachineState *ms)
         dsp_mmu[i] = mmu;
     }
     if (s->dsp1_backend) {
-        s->dsp1 = mh2p_rcc_dsp_create(OBJECT(ms), dsp_mmu, s->dsp1_backend);
+        s->dsp1 = mh2p_rcc_dsp_create(OBJECT(ms), dsp_mmu, s->dsp1_backend,
+                                      rcc_dsp1_reset_complete, s);
         s->dsp_crossbar[0].peer = s->crossbar.peer;
         s->crossbar.peer = &s->dsp_crossbar[0];
         for (unsigned i = 0; i < 64; i++) {

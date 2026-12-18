@@ -16,6 +16,34 @@ qemu_base_args = ['-display', 'none',
                   '-kernel']
 qemu_def_args = ['-M', 'virt', '-cpu', 'max', qemu_base_args]
 
+smc_flush_args = ['-M', 'virt', '-cpu', 'cortex-a15',
+                  '-accel', 'tcg,tb-size=1', '-nographic',
+                  '-semihosting-config', 'enable=on,target=native']
+foreach cache : [false, true]
+  foreach icount : [false, true]
+    name = 'test-tb-flush-smc'
+    args = smc_flush_args
+    env_var = ['MH2P_LOCAL_TB_PC_CACHE=0',
+               'MH2P_LOCAL_TB_PC_CACHE_VERIFY=0']
+    if cache
+      name += '-cache'
+      env_var = ['MH2P_LOCAL_TB_PC_CACHE=1',
+                 'MH2P_LOCAL_TB_PC_CACHE_VERIFY=1']
+    endif
+    if icount
+      name += '-icount'
+      args += ['-icount', 'shift=0,align=off,sleep=on']
+    endif
+    setup = {'test_name': name, 'qemu_args': [args, '-kernel'],
+             'env_var': env_var}
+    if not cache and not icount
+      setup += {'cflags': ['-march=armv7-a', '-nostdlib', '-Wl,--build-id=none',
+                           '-Wl,-Ttext=0x40010000']}
+    endif
+    tests += {'test-tb-flush-smc.S': setup}
+  endforeach
+endforeach
+
 # Multi arch tests
 multi_src = []
 foreach t: tcg_tests['multiarch-softmmu']['tests']

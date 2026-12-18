@@ -156,6 +156,163 @@ static void test_dsp1_diagnostic_pacing(void)
     qtest_quit(s);
 }
 
+static void test_dsp1_deferred_reset(gconstpointer data)
+{
+    bool release = GPOINTER_TO_UINT(data);
+    const char *backend = g_getenv("MH2P_TEST_DSP_RESET_BACKEND");
+    g_autofree char *old_mt = g_strdup(g_getenv("MH2P_IPU_ALLOW_MTTCG"));
+    g_autofree char *old_unlock = g_strdup(g_getenv("MH2P_DSP_UNLOCKED_STEP"));
+    g_autofree char *quoted = NULL;
+    g_autofree char *options = NULL;
+    QTestState *s;
+    uint64_t cycles = 0;
+    const uint32_t program[] = {
+        0xe59f0028, /* ldr r0, marker address */
+        0xe5901000, /* ldr r1, [r0] */
+        0xe3510001, /* cmp r1, #1 */
+        0x1afffffc, /* bne marker loop */
+        0xe59f201c, /* ldr r2, reset-control address */
+        0xe3a01001, /* mov r1, #1 */
+        0xe5821000, /* str r1, [r2] */
+        release ? 0xe3a01000 : 0xe3a01001,
+        0xe5821000, /* str r1, [r2] */
+        0xe3a01002, /* mov r1, #2 */
+        0xe5801000, /* str r1, [r0] */
+        0xeafffffe, /* b . */
+        0x88010000, 0x4ae06410,
+    };
+
+    if (!backend || !qtest_has_accel("tcg")) {
+        g_test_skip("Concurrent DSP test backend or TCG unavailable");
+        return;
+    }
+    quoted = g_shell_quote(backend);
+    options = g_strdup_printf("-accel tcg,thread=multi -S "
+                              "-machine experimental-dsp1-backend=%s", quoted);
+    g_setenv("MH2P_IPU_ALLOW_MTTCG", "1", TRUE);
+    g_setenv("MH2P_DSP_UNLOCKED_STEP", "1", TRUE);
+    s = start_rcc_options(options);
+    if (old_mt) {
+        g_setenv("MH2P_IPU_ALLOW_MTTCG", old_mt, TRUE);
+    } else {
+        g_unsetenv("MH2P_IPU_ALLOW_MTTCG");
+    }
+    if (old_unlock) {
+        g_setenv("MH2P_DSP_UNLOCKED_STEP", old_unlock, TRUE);
+    } else {
+        g_unsetenv("MH2P_DSP_UNLOCKED_STEP");
+    }
+    for (unsigned i = 0; i < ARRAY_SIZE(program); i++) {
+        qtest_writel(s, 0x80100100 + 4 * i, program[i]);
+    }
+    qtest_writel(s, 0x88010000, 0);
+    qtest_writel(s, 0x4a005420, 1);
+    qtest_writel(s, 0x4a005400, 2);
+    qtest_writel(s, 0x4ae06410, 0);
+    qtest_writel(s, 0x4ae06414, 3);
+    qtest_qmp_assert_success(s, "{'execute':'cont'}");
+
+    /* Its first step observes reset and stays active for the release. */
+    g_usleep(3200 * 1000);
+    g_assert_cmphex(qtest_readl(s, 0x88010000), ==, 2);
+    g_assert_cmphex(qtest_readl(s, 0x4ae06410), ==, release ? 0 : 1);
+    g_assert_cmphex(qtest_readl(s, 0x4a005420), ==,
+                    release ? 1 : 0x50001);
+    g_assert_cmphex(qtest_readl(s, 0x4ae06414) & 1, ==, release ? 1 : 0);
+    if (release) {
+        for (unsigned i = 0; i < 100 && !cycles; i++) {
+            cycles = dsp_property(s, "cycles");
+            g_usleep(1000);
+        }
+        g_assert_cmpuint(cycles, >, 0);
+    } else {
+        g_assert_cmpuint(dsp_property(s, "cycles"), ==, 0);
+        qtest_writel(s, 0x4a005420, 0);
+        qtest_writel(s, 0x4ae06410, 0);
+        g_assert_cmphex(qtest_readl(s, 0x4ae06414) & 1, ==, 0);
+        g_assert_cmpuint(dsp_property(s, "cycles"), ==, 0);
+        qtest_writel(s, 0x4a005420, 1);
+        g_assert_cmphex(qtest_readl(s, 0x4a005420), ==, 1);
+        g_assert_cmphex(qtest_readl(s, 0x4ae06414) & 1, ==, 1);
+    }
+    qtest_quit(s);
+}
+
+static void test_dsp1_slow_step_pacing(gconstpointer data)
+{
+    bool enabled = GPOINTER_TO_UINT(data);
+    const char *backend = g_getenv("MH2P_TEST_DSP_RESET_BACKEND");
+    g_autofree char *old_mt = g_strdup(g_getenv("MH2P_IPU_ALLOW_MTTCG"));
+    g_autofree char *old_unlock = g_strdup(g_getenv("MH2P_DSP_UNLOCKED_STEP"));
+    g_autofree char *old_pace = g_strdup(g_getenv("MH2P_DSP_PACE_CLOCK"));
+    g_autofree char *old_slow_pace =
+        g_strdup(g_getenv("MH2P_DSP_PACE_SLOW_STEP"));
+    g_autofree char *old_slow = g_strdup(g_getenv("MH2P_TEST_DSP_SLOW_STEP"));
+    g_autofree char *quoted = NULL;
+    g_autofree char *options = NULL;
+    QTestState *s;
+    uint64_t rate = 1000000;
+
+    if (!backend || !qtest_has_accel("tcg")) {
+        g_test_skip("Concurrent DSP test backend or TCG unavailable");
+        return;
+    }
+    quoted = g_shell_quote(backend);
+    options = g_strdup_printf("-accel tcg,thread=multi -S "
+                              "-machine experimental-dsp1-backend=%s", quoted);
+    g_setenv("MH2P_IPU_ALLOW_MTTCG", "1", TRUE);
+    g_setenv("MH2P_DSP_UNLOCKED_STEP", "1", TRUE);
+    g_setenv("MH2P_DSP_PACE_CLOCK", "2", TRUE);
+    if (enabled) {
+        g_setenv("MH2P_DSP_PACE_SLOW_STEP", "1", TRUE);
+    } else {
+        g_unsetenv("MH2P_DSP_PACE_SLOW_STEP");
+    }
+    g_setenv("MH2P_TEST_DSP_SLOW_STEP", "1", TRUE);
+    s = start_rcc_options(options);
+    if (old_mt) {
+        g_setenv("MH2P_IPU_ALLOW_MTTCG", old_mt, TRUE);
+    } else {
+        g_unsetenv("MH2P_IPU_ALLOW_MTTCG");
+    }
+    if (old_unlock) {
+        g_setenv("MH2P_DSP_UNLOCKED_STEP", old_unlock, TRUE);
+    } else {
+        g_unsetenv("MH2P_DSP_UNLOCKED_STEP");
+    }
+    if (old_pace) {
+        g_setenv("MH2P_DSP_PACE_CLOCK", old_pace, TRUE);
+    } else {
+        g_unsetenv("MH2P_DSP_PACE_CLOCK");
+    }
+    if (old_slow_pace) {
+        g_setenv("MH2P_DSP_PACE_SLOW_STEP", old_slow_pace, TRUE);
+    } else {
+        g_unsetenv("MH2P_DSP_PACE_SLOW_STEP");
+    }
+    if (old_slow) {
+        g_setenv("MH2P_TEST_DSP_SLOW_STEP", old_slow, TRUE);
+    } else {
+        g_unsetenv("MH2P_TEST_DSP_SLOW_STEP");
+    }
+    qtest_writel(s, 0x4a005420, 1);
+    qtest_writel(s, 0x4a005400, 2);
+    qtest_writel(s, 0x4ae06410, 0);
+    qtest_qmp_assert_success(s, "{'execute':'cont'}");
+    for (unsigned i = 0; i < 50 && rate == 1000000; i++) {
+        g_usleep(100 * 1000);
+        rate = dsp_property(s, "diagnostic-clock-rate-ppm");
+    }
+    if (enabled) {
+        g_assert_cmpuint(rate, <, 1000000);
+        g_assert_cmpuint(rate, >=, 20000);
+    } else {
+        g_assert_cmpuint(rate, ==, 1000000);
+    }
+    g_assert_cmpuint(dsp_property(s, "cycles"), >, 0);
+    qtest_quit(s);
+}
+
 static void test_dsp1_native_memory(void)
 {
     const char *backend = g_getenv("MH2P_DSP_BACKEND");
@@ -2425,6 +2582,7 @@ static void test_i2c_real_slave_fifo_transfer(void)
     g_assert_true(qtest_get_irq(s, 56));
     g_assert_cmphex(qtest_readw(s, base + 0x9c), ==, 0x19);
     g_assert_cmphex(qtest_readl(s, base + 0xc0), ==, 0x4100);
+    g_assert_true(qtest_get_irq(s, 56));
     g_assert_cmphex(qtest_readl(s, base + 0x9c), ==, 0);
     g_assert_cmphex(qtest_readl(s, base + 0xc0), ==, 0x4000);
     g_assert_false(qtest_get_irq(s, 56));
@@ -2565,10 +2723,11 @@ static void test_i2c_eeprom(void)
     qtest_writeb(s, base + 0x9c, 0x88);
     qtest_writel(s, base + 0x98, 16);
     qtest_writel(s, base + 0xa4, 0x8403);
-    g_assert_cmphex(qtest_readl(s, base + 0x24) & 6, ==, 4);
+    g_assert_cmphex(qtest_readl(s, base + 0x24) & 6, ==, 0);
     for (unsigned i = 0; i < 16; i++) {
         g_assert_cmphex(qtest_readb(s, base + 0x9c), ==, 0xa0 + i);
     }
+    g_assert_cmphex(qtest_readl(s, base + 0x24) & 6, ==, 4);
     qtest_system_reset(s);
     qtest_writel(s, 0x4a0097a8, 2);
     qtest_writel(s, base + 0xac, 0x50);
@@ -2580,6 +2739,54 @@ static void test_i2c_eeprom(void)
     qtest_writel(s, base + 0xa4, 0x8403);
     for (unsigned i = 0; i < 16; i++) {
         g_assert_cmphex(qtest_readb(s, base + 0x9c), ==, 0xa0 + i);
+    }
+    qtest_quit(s);
+}
+
+static void test_i2c_eeprom_wide_data_access(void)
+{
+    const uint32_t base = 0x48072000;
+    QTestState *s = start_rcc_options(
+        "-device at24c-eeprom,bus=i2c2,address=0x50,rom-size=8192");
+
+    qtest_irq_intercept_in(s, "/machine/interrupt-controller");
+    for (unsigned width = 2; width <= 4; width += 2) {
+        qtest_system_reset(s);
+        qtest_writel(s, 0x4a0097a8, 2);
+        qtest_writel(s, base + 0xac, 0x50);
+        qtest_writel(s, base + 0x98, 21);
+        qtest_writel(s, base + 0xa4, 0x8603);
+        for (unsigned i = 0; i < 21; i++) {
+            uint32_t value = 0xabcd0000 | width << 8 |
+                             (i == 0 ? 1 : i == 1 ? 0x23 : 0x80 + i);
+
+            if (width == 2) {
+                qtest_writew(s, base + 0x9c, value);
+            } else {
+                qtest_writel(s, base + 0x9c, value);
+            }
+            g_assert_cmphex(qtest_readl(s, base + 0x98), ==, 20 - i);
+        }
+        qtest_writel(s, base + 0x98, 2);
+        qtest_writel(s, base + 0xa4, 0x8601);
+        qtest_writeb(s, base + 0x9c, 1);
+        qtest_writeb(s, base + 0x9c, 0x23);
+        qtest_writel(s, base + 0x2c, 4);
+        qtest_writel(s, base + 0x98, 19);
+        qtest_writel(s, base + 0xa4, 0x8403);
+        for (unsigned i = 0; i < 19; i++) {
+            uint32_t value;
+
+            g_assert_cmphex(qtest_readl(s, base + 0x24) & 4, ==, 0);
+            g_assert_false(qtest_get_irq(s, 57));
+            value = width == 2 ? qtest_readw(s, base + 0x9c) :
+                                 qtest_readl(s, base + 0x9c);
+            g_assert_cmphex(value, ==, 0x82 + i);
+        }
+        g_assert_cmphex(qtest_readl(s, base + 0xc0), ==, 0x4000);
+        g_assert_cmphex(qtest_readl(s, base + 0x98), ==, 0);
+        g_assert_cmphex(qtest_readl(s, base + 0x24) & 6, ==, 4);
+        g_assert_true(qtest_get_irq(s, 57));
     }
     qtest_quit(s);
 }
@@ -3461,6 +3668,64 @@ static void test_dcan_receive_fifo(void)
     qtest_clock_step(s, 10000000);
     qtest_writel(s, rx + 0x120, 0x730001);
     g_assert_cmphex(qtest_readl(s, rx + 0x130), ==, 4);
+    qtest_quit(s);
+}
+
+static void test_dcan_firmware_receive_filters(void)
+{
+    static const uint32_t bases[] = { 0x4ae3c000, 0x48480000 };
+    for (unsigned direction = 0; direction < ARRAY_SIZE(bases); direction++) {
+        uint32_t rx = bases[direction], tx = bases[1 - direction];
+        QTestState *s = start_dcan_bus();
+
+        qtest_writel(s, tx, 0x1402);
+        qtest_writel(s, rx, 0x1402);
+        /* One original firmware filter profile pairs extended and standard FIFOs. */
+        dcan_message(s, rx, 63, 0xf2000000, 0xd2000000, 0x1400, 0);
+        dcan_message(s, rx, 64, 0xe003ffff, 0x80000000, 0x1480, 0);
+        for (unsigned id = 0; id <= 0x7ff; id++) {
+            uint32_t arbitration = id << 18;
+
+            dcan_message(s, tx, 1, 0, 0xa0000000 | arbitration,
+                         0x8984, 0x12340000 | id);
+            qtest_clock_step(s, 10000000);
+            qtest_writel(s, rx + 0x120, 0x730040);
+            g_assert_cmphex(qtest_readl(s, rx + 0x128), ==,
+                            0x80000000 | arbitration);
+            g_assert_cmphex(qtest_readl(s, rx + 0x12c), ==, 0xb484);
+            g_assert_cmphex(qtest_readl(s, rx + 0x130), ==,
+                            0x12340000 | id);
+            qtest_writel(s, rx + 0x120, 0x1c0040);
+        }
+        dcan_message(s, tx, 1, 0, 0xe00002a6, 0x8984, 0x12345678);
+        qtest_clock_step(s, 10000000);
+        g_assert_cmphex(qtest_readl(s, rx + 0x9c), ==, 0);
+        qtest_quit(s);
+    }
+
+    QTestState *s = start_dcan_bus();
+    uint32_t rx = bases[1], tx = bases[0];
+
+    qtest_writel(s, tx, 0x1402);
+    qtest_writel(s, rx, 0x1402);
+    dcan_message(s, rx, 59, 0xc0000000, 0x80000000 | (0x476 << 18),
+                 0x480, 0);
+    dcan_message(s, rx, 60, 0xc0000000, 0x80000000 | (0x473 << 18),
+                 0x480, 0);
+    for (unsigned i = 0; i < 2; i++) {
+        uint32_t id = i ? 0x473 : 0x476;
+        uint32_t dlc = i ? 4 : 8;
+
+        dcan_message(s, tx, 1, 0, 0xa0000000 | (id << 18),
+                     0x8980 | dlc, 0x12340000 | i);
+        qtest_clock_step(s, 10000000);
+        qtest_writel(s, rx + 0x120, 0x730000 | (59 + i));
+        g_assert_cmphex(qtest_readl(s, rx + 0x128), ==,
+                        0x80000000 | (id << 18));
+        g_assert_cmphex(qtest_readl(s, rx + 0x12c), ==, 0xa480 | dlc);
+        g_assert_cmphex(qtest_readl(s, rx + 0x130), ==, 0x12340000 | i);
+        qtest_writel(s, rx + 0x120, 0x1c0000 | (59 + i));
+    }
     qtest_quit(s);
 }
 
@@ -7609,6 +7874,14 @@ int main(int argc, char **argv)
                         GUINT_TO_POINTER(0x58882000), test_mmu_registers);
     qtest_add_func("/mh2p-rcc/dsp1-native-memory", test_dsp1_native_memory);
     qtest_add_func("/mh2p-rcc/dsp1-diagnostic-pacing", test_dsp1_diagnostic_pacing);
+    qtest_add_data_func("/mh2p-rcc/dsp1-deferred-reset/released",
+                        GUINT_TO_POINTER(1), test_dsp1_deferred_reset);
+    qtest_add_data_func("/mh2p-rcc/dsp1-deferred-reset/held",
+                        GUINT_TO_POINTER(0), test_dsp1_deferred_reset);
+    qtest_add_data_func("/mh2p-rcc/dsp1-slow-step-pacing/enabled",
+                        GUINT_TO_POINTER(1), test_dsp1_slow_step_pacing);
+    qtest_add_data_func("/mh2p-rcc/dsp1-slow-step-pacing/default",
+                        GUINT_TO_POINTER(0), test_dsp1_slow_step_pacing);
     qtest_add_func("/mh2p-rcc/dsp1-native-local-map", test_dsp1_native_local_map);
     qtest_add_func("/mh2p-rcc/dsp1-native-interrupts", test_dsp1_native_interrupts);
     qtest_add_data_func("/mh2p-rcc/dsp1-mmu0-registers",
@@ -7681,12 +7954,16 @@ int main(int argc, char **argv)
     qtest_add_func("/mh2p-rcc/mcspi-dormant-test-directions",
                    test_mcspi_dormant_test_directions);
     qtest_add_func("/mh2p-rcc/i2c-eeprom", test_i2c_eeprom);
+    qtest_add_func("/mh2p-rcc/i2c-eeprom-wide-data-access",
+                   test_i2c_eeprom_wide_data_access);
     qtest_add_func("/mh2p-rcc/i2c-fifo-irq-reassertion",
                    test_i2c_fifo_irq_reassertion);
     qtest_add_func("/mh2p-rcc/dcan-disconnected-transmission",
                    test_dcan_disconnected_transmission);
     qtest_add_func("/mh2p-rcc/dcan-bus-receive", test_dcan_bus_receive);
     qtest_add_func("/mh2p-rcc/dcan-receive-fifo", test_dcan_receive_fifo);
+    qtest_add_func("/mh2p-rcc/dcan-firmware-receive-filters",
+                   test_dcan_firmware_receive_filters);
     qtest_add_func("/mh2p-rcc/dcan-peer-clock-and-init",
                    test_dcan_peer_clock_and_init);
     qtest_add_func("/mh2p-rcc/dcan-chardev-peer", test_dcan_chardev_peer);

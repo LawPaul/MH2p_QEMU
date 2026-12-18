@@ -51,6 +51,8 @@ tests = {
   'test-interval-tree': [],
   'test-fifo': [],
   'test-envlist': [],
+  'test-timer-notify': [],
+  'test-tb-pc-cache': [],
 }
 
 if have_system or have_tools

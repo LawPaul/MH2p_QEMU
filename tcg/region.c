@@ -29,10 +29,12 @@
 #include "qemu/memalign.h"
 #include "qemu/cacheinfo.h"
 #include "qemu/qtree.h"
+#include "qemu/error-report.h"
 #include "qapi/error.h"
 #include "tcg/tcg.h"
 #include "exec/translation-block.h"
 #include "tcg-internal.h"
+#include "tb-pc-cache.h"
 #include "host/cpuinfo.h"
 
 
@@ -49,6 +51,7 @@
 struct tcg_region_tree {
     QemuMutex lock;
     QTree *tree;
+    TBPCCache *pc_cache;
     /* padding to avoid false sharing is computed at run-time */
 };
 
@@ -83,6 +86,7 @@ static struct tcg_region_state region;
  */
 static void *region_trees;
 static size_t tree_size;
+static bool tb_pc_cache_verify;
 
 bool in_code_gen_buffer(const void *p)
 {
@@ -180,6 +184,21 @@ static void tb_destroy(gpointer value)
 static void tcg_region_trees_init(void)
 {
     size_t i;
+    const char *option = g_getenv("MH2P_LOCAL_TB_PC_CACHE");
+    const char *verify = g_getenv("MH2P_LOCAL_TB_PC_CACHE_VERIFY");
+
+    if ((option && strcmp(option, "0") && strcmp(option, "1")) ||
+        (verify && strcmp(verify, "0") && strcmp(verify, "1"))) {
+        error_report("MH2P_LOCAL_TB_PC_CACHE and "
+                     "MH2P_LOCAL_TB_PC_CACHE_VERIFY must be 0 or 1");
+        exit(EXIT_FAILURE);
+    }
+    tb_pc_cache_verify = verify && !strcmp(verify, "1");
+    if (tb_pc_cache_verify && (!option || strcmp(option, "1"))) {
+        error_report("MH2P_LOCAL_TB_PC_CACHE_VERIFY requires "
+                     "MH2P_LOCAL_TB_PC_CACHE=1");
+        exit(EXIT_FAILURE);
+    }
 
     tree_size = ROUND_UP(sizeof(struct tcg_region_tree), qemu_dcache_linesize);
     region_trees = qemu_memalign(qemu_dcache_linesize, region.n * tree_size);
@@ -188,6 +207,8 @@ static void tcg_region_trees_init(void)
 
         qemu_mutex_init(&rt->lock);
         rt->tree = q_tree_new_full(tb_tc_cmp, NULL, NULL, tb_destroy);
+        rt->pc_cache = option && !strcmp(option, "1") ?
+                       g_new0(TBPCCache, 1) : NULL;
     }
 }
 
@@ -226,6 +247,10 @@ void tcg_tb_insert(TranslationBlock *tb)
 
     g_assert(rt != NULL);
     qemu_mutex_lock(&rt->lock);
+    if (rt->pc_cache) {
+        /* Tree insertions, removals, and resets must not leave stale hits. */
+        tb_pc_cache_clear(rt->pc_cache);
+    }
     q_tree_insert(rt->tree, &tb->tc, tb);
     qemu_mutex_unlock(&rt->lock);
 }
@@ -236,6 +261,9 @@ void tcg_tb_remove(TranslationBlock *tb)
 
     g_assert(rt != NULL);
     qemu_mutex_lock(&rt->lock);
+    if (rt->pc_cache) {
+        tb_pc_cache_clear(rt->pc_cache);
+    }
     q_tree_remove(rt->tree, &tb->tc);
     qemu_mutex_unlock(&rt->lock);
 }
@@ -256,7 +284,16 @@ TranslationBlock *tcg_tb_lookup(uintptr_t tc_ptr)
     }
 
     qemu_mutex_lock(&rt->lock);
-    tb = q_tree_lookup(rt->tree, &s);
+    tb = rt->pc_cache ? tb_pc_cache_get(rt->pc_cache, tc_ptr) : NULL;
+    if (tb && tb_pc_cache_verify) {
+        g_assert(tb == q_tree_lookup(rt->tree, &s));
+    }
+    if (!tb) {
+        tb = q_tree_lookup(rt->tree, &s);
+        if (tb && rt->pc_cache) {
+            tb_pc_cache_put(rt->pc_cache, tc_ptr, tb);
+        }
+    }
     qemu_mutex_unlock(&rt->lock);
     return tb;
 }
@@ -320,6 +357,9 @@ static void tcg_region_tree_reset_all(void)
         struct tcg_region_tree *rt = region_trees + i * tree_size;
 
         /* Increment the refcount first so that destroy acts as a reset */
+        if (rt->pc_cache) {
+            tb_pc_cache_clear(rt->pc_cache);
+        }
         q_tree_ref(rt->tree);
         q_tree_destroy(rt->tree);
     }

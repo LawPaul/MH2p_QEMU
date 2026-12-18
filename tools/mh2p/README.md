@@ -30,7 +30,8 @@ variants and boards have not been validated.
 | Graphics | Diagnostic GLES bridge, native display-controller scanout and native RSTP input | Native GPU command rendering |
 | Ignition | Experimental frame-level CAN wake lets original code set KL15; original IPC watchdog renewals observed | Complete vehicle profile, validated CAN CRC/counters or complete SubCPU peer |
 | Audio | Original DIRANA AXI fault handled; native I2C/SPI controller completion corrected | Full audio, DSP execution/IPC and surviving audio services |
-| Persistence | Emulated RCC persistence service on RSTP with RCC and M4 NvM defaults; backend mappings initialize; one original-backend key round-trips across a restart | Native RCC/M4 persistence path, written M4-owned data, broad consumer coverage |
+| Persistence | Catalog-backed RSTP persistence; separate native RCC/M4 coding cold-read controls distinguish uncommitted writes from a diagnostic NvM commit with valid EEPROM CRC | Complete native shutdown/reset lifecycle, broad consumer coverage |
+| ModKit core/display | Updated experimental core and installed boot guard pass the firmware-fstab `noexec` install/cold-restart fixture; stock `showimage` renders the packaged splash with independently checked native pixels | Original UpdateManager/FileCopy orchestration, full SWUP acceptance, vehicle/RF behavior |
 
 These are diagnostic observations, not a supported end-user HMI launcher.
 The complete paired MMX/RCC harness still depends on private local tooling
@@ -171,8 +172,249 @@ Add `-global mh2p-rcc-dsp.diagnostic-cycles-per-tick=5000` to the RCC
 command line. The pacing value is the minimum percentage of host time for
 the RCC virtual clock; the clock adapts while the DSP runs and does not
 disable guest watchdogs. `MH2P_DSP_PACE_LOG=1` reports pacing adjustments,
-and `MH2P_DSP_STATS=1` reports DSP batch timings. This setup targets faster
-paired boot, not real-time audio or long-running stability.
+and `MH2P_DSP_STATS=1` reports DSP batch timings. This is a diagnostic
+workaround for DSP scheduling pressure, not real-time audio. With the
+deferred DSP reset fix, the private paired harness and guest-clock-paced
+ignition fixture, a bounded run reached 300.541 RCC guest seconds without
+the checked fatal watchdog signatures. It took about 103 host minutes and
+shut down after the check; it does not establish indefinite stability.
+CAN PDU timeouts remained and are separate from those watchdog failures.
+The additional experimental `MH2P_DSP_PACE_SLOW_STEP=1` option excludes the
+current DSP batch duration when identifying an idle gap. A firmware-free
+slow-backend test verifies that 100 ms batches can reduce the virtual clock
+rate; the default gap check leaves the rate unchanged. The current rate is
+readable as the DSP QOM property `diagnostic-clock-rate-ppm`. A paired check
+before the option was gated reached
+live control but failed at M4 tick 10400 with an application-watchdog error:
+task 22 had count 101 against threshold 100. The observer stopped the run,
+which reached only approximately 16 RCC guest seconds, and all owned
+processes exited. This single failure does not establish whether the pacing
+correction caused it. It does show the earlier 300-second pass is not a
+reliable guarantee of watchdog stability.
+A later paired control using the default pacing completed at 300.243 RCC
+guest seconds in 6,429.52 host seconds. The owner and all helpers exited
+successfully, required sampled audio threads were present, and the checked
+watchdog signatures were absent. All 619 DSP samples reported no failure,
+reset-after-execution or firmware exit; sampled McASP2 TX status was zero.
+The ignition-only fixture sent 2,926 frames, and 71 distinct CAN PDU
+timeouts remained. This comparison does not isolate the cause of the earlier
+failure or establish continuous watchdog health, audio playback or full HMI
+readiness.
+
+A later run with the experimental slow-step option completed at 300.278 RCC
+guest seconds in 5,463.70 host seconds, with all helpers exiting successfully
+and no checked fatal watchdog signature. All 536 DSP samples reported no
+failure, reset-after-execution or firmware exit. The same 71 distinct CAN
+PDU timeout indexes remained. This bounded pass does not resolve the
+intermittent application-watchdog failure.
+
+A subsequent traced run with the same option reached 300.172 RCC guest
+seconds in 6,017.31 host seconds, with all helpers exiting successfully and
+no checked fatal watchdog signature. The observer started at approximately
+9.650 guest seconds, so its interval was approximately 290.523 guest seconds;
+the target was measured from the boot counter, not from observer startup.
+All 589 DSP samples reported no failure, reset-after-execution or firmware
+exit, and 71 distinct CAN PDU timeout indexes remained. Channel 6 opened at
+M4 tick 46, task 22 registered at tick 67, and its first four traced sends
+returned successfully. This run did not reproduce either failure path.
+
+The failed run's buffered M4 UART log records that channel 6 was not open,
+followed by `wvdUartLoggingTask: error...2`. Read-only tracing identified task
+22 as `T_DEBUG_TRACE_M4`; firmware analysis shows that this error can cause
+its UART logging loop to exit after one watchdog notification. The failure
+table reported one notification, consistent with that path. Why channel 6
+was not open in that run remains unverified. The send routine checks the
+channel state before sleeping for 50 ticks and then returns error 2 without
+rechecking, so a later successful open would not prevent that send error.
+Older task-22 failures reported zero notifications, so they cannot be assumed
+to have the same cause. A saved RAM snapshot from one older failure shows
+channel 6 open and task 22 on a wait queue, with saved stack frames consistent
+with a pending channel-6 transmit. This suggests a separate possible blocked
+I/O path, but the snapshot alone does not establish why completion was absent
+or whether the current device model still has the same problem.
+Further analysis of that snapshot places the task in the firmware stream
+write's completion wait, with an infinite timeout. Its channel-6 driver
+object has no active request pointer at snapshot time. This does not show
+whether a completion was lost, an object changed after the wait began, or
+some other interaction occurred; the old snapshot lacks the necessary
+event history. No UART behavior was changed on this evidence alone.
+In a subsequent two-CPU diagnostic startup, read-only hooks observed the
+first four channel-6 requests enter the stream wait, receive their completion
+callback on the other M4 core, and return successfully. That trace checks the
+current path but does not reproduce or explain the older failure.
+
+An uncommitted, private scheduling experiment pauses the M4 vCPU immediately
+before task 22's watchdog registration until the real channel-6 state is open,
+with a bounded host-time limit and explicit failure reporting. In one startup
+test with an additional deliberately injected five-second channel-open delay,
+the vCPU waited about five seconds, the real open completed, and the first four
+logging sends returned successfully. This intervention stalls an entire vCPU,
+changes scheduling, and is not hardware behavior; it is not enabled by
+default or established as a reliable workaround. It neither writes guest
+state nor disables a watchdog. That test was deliberately stopped after
+86.035 RCC guest seconds, before the endurance target. At shutdown 4,280
+of 4,281 sends had returned; the remaining pending send was observed only
+at shutdown and is not evidence that it would have remained blocked.
+Another unforced startup exposed a configuration bug: the wait was enabled
+only when the independent artificial delay was also set. A proposed move to
+the observed watchdog-registration entry also failed for that reason. The
+option parsing is corrected and tested independently, but the revised gate
+still requires real-run and endurance validation.
+In an unforced startup the revised gate observed channel 6 already open
+and completed, but that run later failed on an MMX console response timeout
+before readiness, so it was not an endurance pass.
+The corrected gate was subsequently validated in an isolated paired run
+through 300.253 RCC guest seconds (300.000 guest seconds at the observation
+target). All 19,876 task-22 sends returned, all 1,080 DSP samples were clean,
+the observer completed the required audio-thread and slog captures, all
+helpers and the owner exited zero, and no checked fatal RCC, MMX, or M4
+watchdog signature was found. This is a bounded clean watchdog run, not proof
+of indefinite reliability or audible playback. The same run still logged
+71 distinct CAN PDU timeout indexes. Available CAN fixtures contain only the
+documented ignition frame on one bus and ACK-only traffic on the other; no
+raw vehicle capture or DBC/ARXML source was found in the scoped `mh2p-data`
+search.
+An independent two-CPU run without a task-22 channel-wait hook also completed
+300.144 RCC guest seconds from boot. Its observer captured all required audio
+threads and slog, all 19,789 task-22 sends returned, all 1,070 DSP samples
+were clean, and all helpers exited successfully with no checked fatal
+watchdog signatures. This demonstrates that the normal host schedule can
+complete the bounded run without the gate; it does not invalidate the
+separately reproduced closed-channel startup race under constrained scheduling.
+An independent repeat without that scheduling intervention later failed its
+HMI display-management readiness wait; 824 traced task-22 sends had returned
+and no signatures matched the selected watchdog checks. This was not an
+endurance pass. Its tracer source was edited while the old plugin binary was
+already running, so later source fingerprints do not identify that binary's
+exact source revision.
+
+In one traced normal startup, channel 6 opened at M4 tick 40 and task 22
+registered after it was open. Constraining the paired processes to two host
+CPUs delayed the channel open to tick 60, but it still succeeded; the run
+later failed HMI display initialization. In a separate two-CPU experiment,
+starting the RCC virtual clock at 10% opened the channel at tick 23, but the
+DSP subsequently failed on an external-memory read at address zero. With
+unrestricted CPU affinity and the same 10% initial clock and experimental
+slow-step option, a run completed 300.185 RCC guest seconds in 6,249.84 host
+seconds without a checked fatal watchdog signature; all 609 DSP samples
+reported no failure, reset-after-execution or firmware exit. These experiments
+do not establish the cause of the intermittent channel-open failure or a
+reliable pacing workaround.
+
+Another two-host-CPU diagnostic reproduced the task-22 failure. Task 22
+registered at M4 tick 63 with channel 6 still closed; channel 0 and channel 4
+opened at ticks 72 and 92, and channel 6 opened at tick 96. The first
+task-22 send returned error 2 at tick 115 despite the later successful open,
+and the task exited at tick 117. The original application watchdog then
+failed at tick 10400. The observer detected the failure and stopped the run.
+This confirms the startup ordering path for this run, not the reason task 1
+was delayed or the cause of the older zero-notification failures.
+Two further two-CPU runs with additional instruction tracing reproduced the
+same task-22 exit and watchdog failure. In one, channel 0's two driver opens
+and buffer allocation had completed by tick 27, but its overall open call
+returned at tick 49. The gap includes the firmware's receive-buffer setup;
+the trace does not yet distinguish its execution cost from scheduling delay.
+The instruction tracing itself can affect scheduling.
+With the same two-CPU affinity and an initial RCC virtual-clock rate of 25%,
+channel 6 opened at tick 38, before task 22 registered at tick 84; all 423
+traced task-22 sends returned and no task-22 exit was captured. The owner
+subsequently failed during HMI display initialization, with MMX watchdog
+errors in its console; this was not an endurance pass or a safe overall
+workaround. One run cannot establish that the slower initial clock reliably
+avoids the race or the DSP failure observed in the earlier 10% experiment.
+An unrestricted-affinity run with a 25% initial RCC clock and default
+slow-step behavior reached 300.082 RCC guest seconds in 5,571.73 host
+seconds; the observer interval after control readiness was 292.475 guest
+seconds. All helpers exited successfully, 21,132 traced task-22 sends
+returned, and all 546 DSP samples reported no failure, reset-after-execution
+or firmware exit. The 71 distinct CAN PDU timeout indexes remained. This
+bounded result does not establish reliability or full HMI or audio readiness.
+The private paired observer also checks the MMX boot log for the observed
+service-manager reset request and bundle-start watchdog error formats, in
+addition to the RCC watchdog checks. These specific signatures do not cover
+every possible MMX watchdog failure.
+In a repeat two-CPU run, the observer detected the MMX service-manager reset
+request and stopped the run; channel 6 had opened before task 22 registered,
+and 364 traced sends returned. A separate two-CPU experiment started both
+MMX and RCC virtual clocks at 25%. Channel 6 again opened before task 22
+registered, 921 traced sends returned and no checked MMX watchdog record
+appeared, but HMI display initialization timed out and bundle startup errors
+were recorded. Both experiments failed overall and do not establish a safe
+clock configuration. The MMX clock option exists only in the private
+diagnostic launcher and remains disabled by default.
+With four host CPUs and both initial clocks at 25%, a further run reached
+300.151 RCC guest seconds from boot in 5,326.20 host seconds. The observation
+interval after readiness was 289.228 guest seconds. Channel 6 opened at M4
+tick 11 before task 22 registered at tick 62, and all 20,423 traced sends
+returned. All helpers exited successfully, and all 513 DSP samples had no
+failure, reset-after-execution or firmware-exit flag. No checked fatal
+watchdog signatures were observed, but 71 CAN PDU timeout indexes remained.
+This is one bounded run, not proof that the startup race or watchdog failures
+are resolved, nor proof of audio playback or complete HMI readiness.
+A further instrumented two-CPU startup showed channel 0 and channel 4 each
+iterating over 386 receive buffers before their open calls returned. For
+channel 0, sampled iterations progressed from index 0 at tick 37 through
+index 256 at tick 74, and the open returned at tick 81. Channel 6 opened
+at tick 105, before task 22 registered at tick 156; all 380 traced sends
+returned before the observer stopped the run for an MMX service-manager
+watchdog reset request. This shows work occurring during the previously
+observed gap, but neither proves why the work is slow nor separates firmware
+execution from host scheduling and tracing overhead.
+In an unrestricted-affinity startup-only comparison using the same tracing,
+channel 0 advanced from index 0 at tick 19 to index 256 at tick 25, and its
+open returned at tick 29. Channel 6 opened at tick 46 and task 22 registered
+at tick 65. All 449 traced sends returned before an intentional shutdown
+after control readiness; the endurance observer therefore did not complete.
+This comparison is consistent with host resource pressure contributing to
+the delay, but the two observations do not establish its cause or reliability.
+In a two-CPU comparison with a 25% initial RCC clock, channel 0 advanced
+from index 0 at tick 12 to index 256 at tick 18 and returned at tick 30;
+channel 6 opened at tick 56 and task 22 registered at tick 133. The observer
+again stopped the run for an MMX service-manager watchdog reset request,
+after 382 traced sends had returned. Slowing the RCC clock did not resolve
+the independent MMX failure.
+An opt-in private launcher experiment split the original OOC starter at its
+OOC boundary: RSTP and runmode still started early, while the original OOC
+phase ran after runtime preparation, shortly before the service manager.
+Under two-CPU pressure the service manager started about 11 host seconds
+after the deferred OOC phase, and no checked MMX reset request appeared
+before the run stopped. However, with an initial 25% RCC clock, task 22
+registered at tick 54 while channel 6 was still closed; the channel opened
+at tick 56, the send returned error 2 at tick 105, and task 22 exited at
+tick 111. The original M4 watchdog failed at tick 10400. This experiment
+does not establish an MMX fix or an RCC clock workaround; it confirms that
+25% initial RCC pacing can still lose the startup race.
+Another two-CPU experiment combined deferred OOC startup with initial RCC
+and MMX clocks of 10% and 25%, respectively. It reached control readiness
+and 295.939 RCC guest seconds from boot without a checked fatal watchdog
+signature. The observer stopped at its 12,000-host-second limit before its
+300-second target and did not perform its final thread captures, so this is
+not an endurance pass. All 1,058 DSP samples reported no failure,
+reset-after-execution or firmware exit. At shutdown the tracer reported
+19,902 sends started and 19,901 finished, with one pending; shutdown alone
+cannot establish whether that send would have completed. The 71 CAN PDU
+timeout indexes remained.
+With a longer host-time allowance, a repeat of that two-CPU configuration
+reached 300.161 RCC guest seconds from boot in 12,831.90 host seconds; the
+observation interval after control readiness was 287.680 guest seconds.
+The watchdog observer completed its final captures, found its required audio
+threads, and detected no checked fatal watchdog signatures. All 1,107 DSP
+samples had no failure, reset-after-execution or firmware-exit flag; all
+20,230 traced task-22 sends returned. The 71 CAN PDU timeout indexes
+remained. The overall harness nevertheless exited unsuccessfully when the
+guest-clock CAN helper encountered a QMP disconnect during shutdown. This
+is a bounded observer result, not a clean overall harness pass or proof of
+reliability, HMI completeness or audio playback.
+After correcting the private CAN helper's handling of an EOF during an
+explicitly completed shutdown, another two-CPU run with the same clock and
+OOC settings completed at 300.144 RCC guest seconds from boot in 12,187.81
+host seconds. The observation interval after control readiness was 287.688
+guest seconds. All helpers exited successfully; the required sampled audio
+threads survived, all 19,789 traced task-22 sends returned, and all 1,070
+DSP samples had no failure, reset-after-execution or firmware-exit flag.
+The checked watchdog signatures were absent, but 71 CAN PDU timeout indexes
+remained. This is a bounded diagnostic result rather than proof of a
+reliable fix, audible playback or full HMI readiness.
 
 For DSP recovery diagnostics, enable `-trace enable=mh2p_rcc_dsp_reset_write`
 on the RCC. This shows which guest CPU wrote the DSP reset-control register,
@@ -434,6 +676,12 @@ transfers one FIFO byte per access, including 16-bit and 32-bit accesses.
 With temporary diagnostic I2C responders, the original driver completed a
 20-byte amplifier read that previously faulted when each halfword read
 consumed two FIFO bytes. Those responders are not audio-device models.
+The original amplifier firmware's mute-status reporting checks bit 0 of
+bytes 2 through 5 from the first device and bytes 2 and 4 from the second.
+If all six bits are clear it reports mute on; if any is set it reports mute
+off. A zero-filled diagnostic response therefore does not represent an
+unmuted amplifier. These checks do not identify the devices or establish
+their complete status protocol.
 With the corrected controller and no diagnostic I2C responders, a paired
 firmware run also reached 300.56 RCC guest seconds with the required audio
 threads present and no observed DSP reset or exit.
@@ -596,6 +844,78 @@ startup-window measurements, not a complete endurance-run profile. The
 deterministic RCC `icount shift=0` profile and guest pacing remain unchanged;
 the long runtime must not be attributed solely to the DSP interpreter.
 
+For local profiling, `MH2P_EXPERIMENTAL_TIMER_NOTIFY=1` limits icount
+notifications of non-default virtual timer lists to those with expired
+timers; the default timer-list notification is unchanged. This is disabled
+by default, incompatible with record/replay, and is not an endurance- or
+audio-health result. Short paired
+controls with identical binaries measured 31.13 host seconds per RCC virtual
+second without it and 24.74 with it in a roughly 100-host-second later
+window. The opt-in run passed bidirectional network checks and showed no
+native DSP failure, reset, or firmware exit in that short observation.
+Timer ordering across AioContexts and longer guest operation still need
+validation. Do not use this experiment as evidence that the five-minute
+survival result has been reproduced.
+
+For local TCG profiling, `MH2P_LOCAL_TB_PC_CACHE=1` enables an experimental
+host-PC translation-block lookup cache. Tree changes clear the cache while
+holding the tree lock. Set `MH2P_LOCAL_TB_PC_CACHE_VERIFY=1` as well to
+compare cache hits with the original tree lookup; verification adds overhead.
+Both options default to off. With the timer experiment also enabled, short
+paired controls using the same binary measured 24.66 host seconds per RCC
+virtual second without the lookup cache and 22.68 with it in a roughly
+100-host-second later window. The cache-enabled run passed bidirectional
+network and display-connection checks without a native DSP failure, reset,
+or firmware exit. These results do not establish longer-term stability.
+The ARM TCG self-modifying-code stress test also exercises repeated small
+translation-cache flushes, with this lookup cache both disabled and enabled.
+It exposed a stale predecessor used for chaining after a synchronous flush;
+the local fix discards that predecessor when generation flushes the cache.
+These synthetic tests do not replace paired firmware endurance validation.
+A later bounded paired run with both experiments and lookup verification
+enabled reached 14.29 RCC virtual seconds in approximately 400 host seconds.
+It passed the bidirectional network check, with no sampled DSP failure,
+reset, or firmware exit. The run was stopped at its host-time bound; the
+RCC display connection and five-minute survival were not verified.
+
+A subsequent paired endurance run with both experiments enabled and lookup
+verification disabled reached 300.049 RCC virtual seconds. The observation
+took 7,430 host seconds, compared with 9,869 seconds for the earlier
+unoptimized endurance run; this is a comparison between separate builds
+and runs, not a same-binary control. The active observation window averaged
+24.66 host seconds per RCC virtual second. The network check passed, the
+required audio control and watchdog threads remained present, and no DSP
+failure, reset, or firmware exit was sampled. Both runs used the explicit
+McASP1 receive-clock fixture and diagnostic DSP assumptions described above.
+This result does not verify physical clock routing, receive audio, or full
+HMI readiness; the RCC display connection was not verified in this run.
+
+A separate short, instrumented paired run with both experiments enabled
+investigated the remaining translation-block jump-cache misses. Across its
+last ten complete five-million-lookup windows, about 86.20% were hits,
+5.09% missed because a different virtual PC occupied the entry, and 6.45%
+missed because the instruction-count portion of the translation flags
+differed. These counters include all RCC vCPUs and add profiling overhead;
+they are not an end-to-end speed measurement. In particular, changing the
+instruction count or reusing a translation with mismatched flags would change
+guest execution and is not an optimization established by this measurement.
+Another instrumented run counted pairs of instruction-count flags at those
+misses. In its final complete million-miss window, the four pairs 0/1, 1/0,
+0/2 and 2/0 accounted for approximately 53.5% of count-mismatch misses.
+Here a count of zero encodes the normal maximum translation size, not zero
+guest instructions. This identifies a possible cache-associativity experiment,
+but does not by itself establish a speedup or safe invalidation.
+
+A local experiment separated the zero-count and nonzero-count translations
+into two jump-cache entries. With the timer and host-PC cache experiments
+enabled in both configurations, a same-binary control measured 24.95 host
+seconds per RCC virtual second without the extra entry versus 23.95 with it
+over an approximately 290-host-second window. A reverse-order repeat measured
+23.95 without it versus 23.98 with it. These short observations did not show
+a repeatable improvement, so the extra jump-cache experiment was removed.
+The four runs passed bidirectional network checks and showed no sampled DSP
+failure, reset, or firmware exit; they were not endurance or audio tests.
+
 The original RCC loader now creates its IPC device nodes and loads/starts
 the unchanged DSP image through its own allocated mappings. TIMER10 is connected
 to the existing counter/IRQ/clock/reset model. The power-clock experiment also
@@ -717,16 +1037,39 @@ as native watchdog health.
 
 [hmi_readiness.py](hmi_readiness.py) optionally checks this independent
 failure evidence with `--m4-uart /path/to/rcc-m4-uart7.log` alongside the
-display console capture. A timestamped native IPC watchdog reboot, M4
-fatal watchdog loop or M4 power-controller watchdog reset request fails
+display console capture. A timestamped native IPC watchdog reboot, M4 idle
+watchdog timeout, fatal application-watchdog loop or M4 power-controller
+watchdog reset request fails
 the check even if display initialization succeeded. Normal watchdog setup
 and status messages do not fail it. An empty or short M4 capture contains
 no such failure evidence, but is not a watchdog-health pass.
 
+The unlocked DSP execution path previously lost a reset release made while a
+batch was running: completion destroyed the backend without reevaluating the
+PRM request. It now reevaluates that request after the batch ends. A concurrent
+ARM vCPU regression checks both release and continued assertion, including
+PRM status and backend execution. This race is not established as the cause
+of the historical watchdog errors.
+
+With this fix, paired run `dsp-reset-endurance-20261124-ba` reached 300.45
+RCC guest seconds; all observed audio threads remained present, the watchdog
+checks passed, and 566 DSP samples recorded no reset after execution, firmware
+exit, or backend failure. The run still logged 71 distinct CAN PDU timeouts,
+including entries 68 and 73 at tick 30131. It does not establish working audio
+or full HMI readiness.
+Static receive-table analysis finds direct CAN-to-COM routes for 68 of those
+71 monitored handles. The other three have no matching PduR input in the
+examined receive table. These are configuration routes, not evidence that the
+messages reached a particular bus or that their payloads, timing and signal
+semantics are known; several routes have different receive callbacks.
+
 For RCC audio captures, add `--rcc-audio-log /path/to/rcc-boot-0.log`.
 A native `[SLK_CYC]` timestamped `[SL_DSP_Watchdog]Reset: DSP WD Detection`
 line fails the check even if display initialization or subsequent DSP replies
-succeeded. A watchdog warning alone is not a reset. Command echoes are not
+succeeded. A native `SIGWD` thread-watchdog signal or a `TWD_MON` thread error
+also fails the check. The latter allows one interleaved console input byte
+before the record, as observed in a historical capture. A watchdog warning
+alone is not a reset. Command echoes are not
 accepted as native reset records, and absence of reset records does not
 establish sustained DSP or audio health. The same option rejects a native
 `[PMR_RBT]` completed process-shutdown record. Use captures ending before
@@ -1362,9 +1705,464 @@ retry. A fault after early notification is logged and blocks that DMA path;
 the transfer-controller error registers are not modeled. DMA servicing is
 deferred in 1 ns steps, not calibrated bus timing or a general TPTC queue.
 This is not general EDMA emulation.
-In a bounded paired original-firmware run with the deadline ordering change,
-McASP2 reported no transmit underrun through the last observed 10.23 RCC guest
-seconds. This is not an endurance pass or evidence of audible output.
+In a paired original-firmware run with the deadline ordering change, the
+audio-thread endurance check reached 300.13 RCC guest seconds with all required
+threads present. Across 543 DSP samples through 299.98 guest seconds, McASP2
+transmit status remained zero, with no observed DSP reset, exit or backend
+failure; no McASP2 underrun was traced. A reversible native HMI touch round trip
+also passed during the run, but full HMI readiness was not established. All
+543 snapshots of the first four McASP2 transmit buffers were zero. Those
+infrequent snapshots do not establish that every transmitted word was zero,
+and no known active audio source was supplied. These observations do not
+demonstrate audible output.
+The same run logged 71 original M4 CAN PDU timeout records for distinct
+monitor entries: 69 before M4 tick 6000, followed by entries 68 and 73 at
+tick 30108 and counter 3000. These are separate from the idle and thread
+watchdog signatures checked above. The entry numbers are indexes into the original
+firmware's timeout table, not CAN identifiers. A separate read-only capture
+of the initialized table maps these entries to monitored PDU handles 32 and
+21, respectively. Original receive tables route standard CAN ID `0x476`
+(eight bytes) to COM PDU 32 and `0x473` (four bytes) to COM PDU 21. This
+identifies the configured receive routes, not valid payloads or proof that
+every other possible route is absent. Both COM entries select the original
+receive callback that marks the matching timeout entry and forwards the
+message; this does not establish that arbitrary message data is safe or
+correct. The original driver's exact receive-object configuration assigns
+both IDs to driver controller 0, whose register base is `0x48480000`. That
+is DCAN2, wired to `canbus1` in this model; the paired diagnostic's `can2`
+peer on that bus was ACK-only. This static assignment does not establish
+valid payloads or rule out other routes. In the captured timeout table both
+entries have notification selector `0x02`: on timeout the original firmware
+constructs and dispatches a notification containing the PDU handle and timeout
+state, in addition to logging the timeout. The original PDU 32 signal
+consumer returns failure without reading its signals while that entry is
+timed out. With that timeout check satisfied, the same consumer also reads
+two signals from PDU 33, which the receive table maps to six-byte CAN `0x477`
+on `canbus1`. Isolated execution with controlled COM buffer data showed that
+the consumer ignores the PDU 33 signal-read failure status and still copies
+buffered data when PDU 33 is inactive. This identifies a dependency, not valid
+vehicle values or proof of a particular runtime failure.
+All three entries select the same receive callback, which marks receipt and
+forwards the PDU before returning acceptance. Isolated execution of the
+original COM path accepted zero and every individual payload-bit pattern for
+each entry (147 cases total), copied the data and marked receipt. The
+forwarding and subsequent processing calls were intercepted, so this is not
+proof that those payloads are valid downstream or representative of a car.
+Isolated execution of the original firmware's receive marker and
+timeout scan with captured table state confirmed that receipt of PDU 32 or
+21 clears its timeout and dispatches a recovery notification. The downstream
+meaning of that notification and the data values remain unverified. The
+diagnostic vehicle peer supplied
+only the ignition frame, while the other CAN peer acknowledged transmissions
+without supplying a vehicle profile. These timeouts are distinct from the M4
+idle and application watchdog failures; the missing vehicle messages and
+their payloads remain unverified.
+For the newer 300-second run, static analysis found CAN-to-COM routes for
+all 71 timed-out entries: 68 direct and three through a multiplexer. Twelve
+match exact receive objects: five on `canbus0` and seven on `canbus1`. For
+the remaining 59,
+the original software receive filter's descending, first-match scan maps
+53 to shared objects for controller 1 (`canbus0`) and six to shared objects
+for controller 0 (`canbus1`). The scan analysis was checked against 438
+executions of the original firmware filter, covering all mapped identifiers
+and additional nonmatching and extended identifiers. These are software-filter
+candidates. A DCAN qtest using one firmware filter profile verifies reception
+of all 2,048 standard identifiers on both emulated controllers, and checks the
+exact `0x476` and `0x473` objects. It does not establish which filter profile
+the running firmware selected or prove end-to-end delivery to COM.
+The three multiplexed timeout entries receive eight-byte standard CAN `0x6b4`:
+the original handler selects PDU 217, 218 or 219 from the low two bits of
+the first byte for values 0, 1 or 2, respectively. Isolated execution of
+the original handler verifies all 256 first-byte values, copying all eight
+bytes unchanged for selections 0–2 and selecting none for value 3.
+The parent route is a `canbus0` software-filter candidate. A public
+[VW MLB CAN database](https://github.com/commaai/opendbc/blob/c55bd39ea2cd72cf60d7a746c56ecf67f446dd8a/opendbc/dbc/vw_mlb.dbc)
+independently describes `0x6b4` as a multiplexed VIN message with the same
+length and two-bit selector; the original firmware also defines byte-wide
+signals at offsets 1 through 7 for each of the three child PDUs. This supports
+the identification but does not establish that the database matches this
+particular car, nor supply its VIN or other vehicle-specific values. Comparing
+all 71 timeout entries against that database found 13 matching identifier and
+length pairs (including the three `0x6b4` selectors), four identifiers with
+different lengths and 54 identifiers absent. The relevant `canbus1` IDs
+`0x473`, `0x476` and `0x477` are absent. An identifier and length match alone
+does not establish signal compatibility or prove this is the same bus.
+These
+mappings alone do not establish vehicle signal meanings, timing, counters
+or valid data.
+The same run captured 22,511 RCC transmissions on `canbus0` and 60,294 on
+`canbus1`; none used the corresponding mapped timeout IDs on either bus.
+Those are outgoing RCC frames, not a capture of the missing vehicle traffic.
+Its ignition-only fixture sent 57,562 frames at a host-clock interval of
+0.1 seconds during the 300.455-second RCC guest-time observation, roughly
+192 frames per guest second on average. That rate is not a verified vehicle
+transmission profile. A guest-clock-paced ignition diagnostic was tested
+separately, but it does not supply the other missing vehicle messages. The
+private paired launcher now selects that guest-clock pacing: a short,
+deliberately stopped paired check sent 36 ignition frames over 120,166 RCC
+counter ticks (about 3.667 guest seconds). The second peer remained ACK-only.
+This confirms launcher wiring, not a verified vehicle period or watchdog
+endurance. The private supervisor also treats an early clean exit of a CAN or
+SubCPU peer as a failure while the paired session is active, rather than
+continuing without that peer. Recorded normal session shutdown remains allowed.
+Seven focused lifecycle tests passed, including a clean peer exit, and a
+separate paired check confirmed that terminating the active CAN peer stops and
+reaps the owned guests. That deliberately interrupted check is not an
+endurance run.
+
+A fresh paired run with guest-clock ignition pacing completed its bounded
+audio-thread check at 300.00 RCC guest seconds, taking about 5,536 host
+seconds. The fixture sent 2,920 ignition frames (rather than 57,562 with the
+old host-paced fixture); all required sampled audio threads were present and
+the recorded M4 idle-watchdog, RCC SIGWD and thread-watchdog error signatures
+were absent. Across 543 DSP samples, none reported `failed`,
+`reset_after_execution` or `firmware_exit`, and McASP2 TX status was zero
+in every sample. All five helpers and the owner exited zero. The same run still
+logged 71 distinct CAN PDU timeouts, including the late entries 68 and 73.
+Neither this bounded check nor the smaller fixture rate establishes valid
+vehicle traffic, continuous watchdog health, audible audio or full HMI
+readiness.
+The original MMX image contains touchscreen WAV assets and a QNX `wave`
+utility. In a separate paired run, direct playback of an original touchscreen
+WAV failed with `device open: No such file or directory`; no `/dev/snd` was
+present on either guest. In another paired run, the original MMX early-driver
+script's `io-audio` command initially failed to find its Tegra driver; adding
+the existing `/armle/lib/dll` directory to its library path loaded the driver.
+The driver then faulted in `apbdma_init` on its first write of `0x80000000` to
+the then-unimplemented Tegra APB DMA global register at `0x60020000`. That
+global enable bit now has readback, APB DMA reset and machine-reset behavior;
+the interrupt mask supports 32 channel bits and write-only set/clear aliases.
+The Tegra K1 reference lists the mask readback reset value as unspecified;
+this model initializes it to zero. Channel configuration registers and
+receive-channel arming were added later; interrupt generation and sample
+transfers remain unimplemented.
+After the mask clear at `0x60020024` was handled, a separate original-driver
+run advanced to an unsupported zero write at `0x70300000`, the first AHUB
+APBIF channel control register, and faulted. It did not create `/dev/snd`.
+Disabled channel control and audio CIF registers 0 through 9 retain
+configuration and reset with APBIF. Channel clear accepts TX/RX soft resets
+while the channel is disabled; the reset bits self-clear without altering
+channel or CIF configuration. Later work also permits enable-state readback
+and active soft resets of empty channels; neither provides FIFO transport
+or DMA requests.
+A subsequent original-driver run advanced to an unsupported zero write to
+the APBIF channel-clear register at `0x70300004`, then faulted; `/dev/snd`
+was still absent. With zero writes and CIF configuration modeled, another
+run reached a nonzero channel soft reset and faulted there; `/dev/snd` was
+still absent. A repeat with reset logging identified the operation as an RX
+soft reset of channel 0: the original driver wrote `0x40000000` to
+`0x70300004`, faulted, and did not create `/dev/snd`. The original driver's RX
+reset routine polls for that bit to clear and restores the saved channel and
+RX CIF configuration. The disabled-channel soft reset now covers that
+empty-FIFO case; it does not establish progress beyond the reset, and FIFO
+depth and active transfer behavior still need to be established.
+In a subsequent paired original-driver check, the APBIF reset completed and
+the driver next faulted in `i2s_clear_registers` on a zero write to
+`0x70301000`. The Tegra I2S0-4 register configuration now includes the
+documented reset values, disabled-channel control, timing, slot and CIF
+configuration, flow-control status and counters while disabled, and
+peripheral/machine reset. A second paired driver check passed the initial I2S
+configuration but faulted on a zero write to I2S0 `FLOW_STATUS` at
+`0x70301024`; the disabled-channel status control now handles that write.
+The next original-driver check reached `apbif_unmask_i2s_under_over` and
+faulted reading APBIF I2S interrupt mask `0x703000b0`. Its documented
+`0x7fff03ff` reset value, writable mask and APBIF reset behavior are now
+modeled; this is mask configuration, not interrupt generation.
+With that mask available, the original driver reached `i2s_enable_rx` and
+attempted to enable the I2S0 receiver. That first attempt failed explicitly.
+The I2S receiver enable and corresponding APBIF I2S RX-enabled live-status
+bits are now modeled from receiver control state (and cleared on reset).
+Enabling a receiver is not proof of an incoming signal: there is no external
+audio input, and no samples are synthesized. In the next paired run, the
+original driver passed its I2S0 RX-enabled wait at APBIF `0x7030008c` bit 11
+but faulted when it tried to enable I2S0 TX. The matching I2S TX control and
+live-status bits are now modeled as enable state as well, without synthesizing
+output samples. A further paired run reached the I2S0/2/4 RX and TX enable
+steps before the driver faulted on the first ADX clear-register write at
+`0x70303800`. `/dev/snd` was still absent, so this is not audio readiness.
+ADX0 disabled-channel configuration and its addressed audio RAM were then
+modeled. The original driver passed ADX0 initialization and next faulted on
+the first ADX1 clear-register write at `0x70303900`. ADX1 now has separate
+registers and audio RAM, with reset and readback covered by qtest. The next
+paired check passed ADX1 initialization and faulted at the first AMX0
+clear-register write (`0x70303000`). Both AMX register banks now use the
+shared addressed-RAM implementation and distinct AMX control/CIF reset
+values. Neither the AMX nor ADX model routes audio samples; their enable
+controls are now retained but do not move samples. Driver progress after the
+AMX addition was checked in a paired run: the driver passed both AMX banks
+and faulted at AFC0 `0x70307000`, in `afc_clear_registers`, on a
+`0x80000000` control write. The original AFC routine also polls bit 1 for
+soft-reset completion and programs discrete configuration registers through
+`+0x50`. AFC0 now retains those configuration writes and self-clears bit 1;
+attempting to enable its transfer still fails explicitly. This is not an
+AFC sample-flow implementation. The next paired run passed AFC0 and faulted
+at AFC3 `0x70307300` on the same initial control write. The six AFC register
+banks now have independent configuration/readback and reset behavior; driver
+progress was checked after that extension. The original driver passed AFC
+initialization and faulted at the first DAM0 write (`0x70302000`) inside
+`dam_clear_registers`. DAM0-2 now retain the disabled configuration observed
+in the original driver, including per-input/output CIF direction and machine
+reset state. Actual DAM sample mixing remains unsupported; a paired
+driver run passed DAM configuration and faulted on the first read of APBIF
+DAM0 live status (`0x70300090`). APBIF DAM0-2 live status now reflects the
+corresponding DAM input/output enable bits and empty FIFOs; it does not
+claim sample availability or implement mixing.
+The next original-driver run passed the live-status read and attempted to
+program DAM0 filter coefficients at `0x703020fc`. DAM0-2 now retain 64
+coefficient words each with addressed write/read and auto-increment behavior.
+This only models coefficient storage; it does not perform filtering. Another
+paired run passed coefficient programming and faulted on the disabled DAM0
+conversion-configuration write at `0x703020f4`. DAM0-2 now retain the observed
+`+0xf0` and `+0xf4` configuration registers without processing samples.
+The next original-driver run reached DAM0 input enable, then stopped at its
+output/mixing enable. The DAM output now accepts its enable control and reports
+that state independently of FIFO availability, as the I2S controls already
+do. Its FIFO remains empty because the input has no audio source; this is
+not a working mixer or audible-audio solution.
+The next original-driver run enabled DAM0 and DAM1, then faulted at
+`0x70302400`. The Tegra124 device tree identifies DAM0-2 at
+`0x70302000`, `0x70302200`, and `0x70302400`, respectively; the previous
+`0x100` spacing was wrong. The three instances now have independent
+`0x200`-spaced register and coefficient-RAM banks.
+With that map fixed, the original driver configured all three DAMs and
+reached AXBAR receive-port routing at `0x70300800`. The two AXBAR route
+banks now retain the original driver's 41 receive-port source selections;
+route readback alone does not move samples through the AHUB.
+The next original-driver run passed AXBAR route setup and faulted at APB DMA
+channel 10 AHB memory pointer `0x60021290`. APB DMA now retains separate
+32-channel configuration registers at `0x40` intervals; channel status stays
+idle and an actual transfer start still fails explicitly. Configuration
+readback does not establish FIFO requests, interrupts, or sample delivery.
+The next original-driver run configured channel 10 and stopped on its
+actual transfer-enable write. The original process then terminated with
+SIGBUS; `/dev/snd` was still absent. The DMA engine and APBIF FIFOs must
+be connected before treating this as working playback.
+The original channel-10 start requests APBIF channel-5 RX FIFO at
+`0x70300230`, writing into guest memory, with count `0x5fc`. An APBIF
+receive DMA channel can now be armed and stopped with busy status, but in
+the absence of incoming samples it never copies data or reports completion.
+Memory-to-FIFO DMA and actual output remain explicitly unsupported.
+The next original-driver run armed channel 10 and stopped at APBIF receive
+enable. APBIF TX/RX controls now retain enable state without claiming data
+in the empty FIFO; no FIFO-to-memory transfer or audio input is implemented.
+The next original-driver run enabled APBIF channel 5 RX and reached ADX0
+output-channel enable. AMX input and ADX output controls now retain enabled
+state independently of sample transport; neither routes or emits PCM yet.
+The next original-driver run enabled ADX0, AMX0 and APBIF channel 1 TX,
+then faulted during an active TX FIFO soft reset. The original driver
+polls for reset completion and restores the channel configuration. Because
+no APBIF FIFO storage exists yet, the reset now self-clears without changing
+the enabled control or claiming that any samples were flushed.
+The next original-driver run passed that reset and faulted starting APB DMA
+channel 3, targeting APBIF channel 1 TX FIFO at `0x7030002c`.
+Memory-to-FIFO DMA and subsequent AHUB sample routing are still missing;
+this run did not create `/dev/snd`.
+APB DMA playback now validates the guest RAM source, global/channel enable,
+APBIF TX enable and transfer count, then reads a real 32-bit word from guest
+memory into an APBIF TX holding slot. A TX FIFO read consumes that word and
+stages the next word from the validated transfer range (`WCOUNT + 4` bytes)
+while the DMA channel remains enabled. Stopping DMA cancels further staging
+without erasing a word already in the FIFO; an active TX reset discards both
+pending data and transfer progress. After stopping and rearming the channel,
+a new transfer requested while the one-word slot is occupied waits for the
+old word to be consumed; stopping that transfer cancels the queued request
+without erasing the old word.
+Channel busy status reports a transfer still waiting to stage data, not a
+completed word held in the FIFO; an armed receive channel without samples
+is idle. No clocked FIFO draining, AHUB sample routing or output sink exists,
+so this is not working PCM playback. When DMA stages the final TX word in
+the holding slot,
+the channel reports end-of-count (status bit 30), even before that word is
+read. It asserts its Tegra124 per-channel IRQ only when interrupt enable and
+the global channel mask permit it, and clears that status/IRQ on a
+write-one-to-clear.
+An APBIF reset discards the held word but does not acknowledge the independent
+DMA completion status. This models completion of a *staged* transfer rather
+than autonomous playback: the original driver has no clocked FIFO consumer
+in this machine.
+In an earlier bounded paired original-firmware run, `io-audio` stayed alive
+and created `/dev/snd`, including the `MPL1 -> pcmC0D0p` playback node.
+That confirms device initialization, not sustained DMA, routed PCM, or audible
+output. In a separate bounded repeat, the original
+`/eso/audio/Wavefiles/system/All/DMB_Warntone.wav` was submitted to the
+guest `wave` utility after `/dev/snd` appeared. The synchronous command did
+not complete before the control timeout, and the paired audio helper stopped
+that run. A separate nonblocking retry confirmed the utility opened its
+48-kHz mono, signed 16-bit playback stream, then remained waiting in
+`select` until interrupted. The hardware trace showed only the earlier
+channel-3 staging event; no later FIFO consumption, sustained PCM or audible
+output was observed. That bounded retry was shut down after inspection,
+not run as an audio endurance test. No serial audio transport or clocked
+sink is modeled.
+After the completion/IRQ change, a bounded paired repeat still initialized
+the original `io-audio` daemon and exposed `/dev/snd/MPL1`; its trace still
+only staged the initial channel-3 TX word. This checks that driver startup
+did not regress, not that any completion IRQ was triggered by native PCM.
+The completion point is now the final *DMA write into* the modeled TX slot,
+not the later FIFO read: a one-word transfer completes before any consumer
+reads it. Channel busy status tracks unstaged words or a deferred request
+rather than an already completed word held in the slot. The original warning
+WAV was retried after this correction: `io-audio` again exposed
+`/dev/snd/MPL1`, but the guest `wave` process remained waiting and the
+hardware trace recorded no additional channel-3 staging beyond initialization.
+This did not establish working playback.
+With first-word logging enabled, another bounded paired repeat observed the
+original driver stage `0x00000007` from guest RAM on channel 3. Starting the
+original warning WAV did not cause another staging event over the observation
+interval. A nonzero initialization word does not establish that the WAV's
+samples reached the FIFO, much less an audio sink.
+The original Tegra audio driver also reads APBIF channel status at channel
+offset `0x08`: its TX-ready check compares the status high-byte free-word
+count with the configured threshold plus one, and its TX-busy helper reads
+status bit 1 (the public AHUB header names this bit TX_TRIG). The modeled
+one-word TX holding slot now reports one free word
+when empty and busy with zero free words when occupied. This is status for
+the current bounded model, not an assertion about the real FIFO's depth; it
+does not clock the slot, route samples, or produce sound.
+The APB DMA byte-status register at channel offset `0x08` reports the number
+of bytes staged by the current modeled TX transfer; the original driver's
+position function reads that register. The separate word-transfer register
+at offset `0x24` reports the remaining count in the `0xfffc` field, as used
+by Linux on Tegra controllers with a separate word-count register. Both are
+read-only. Earlier treatment of the count as part of channel status at
+offset `0x04` was incorrect for that controller.
+The modeled TX staging also honors the DMA channel pause bit at offset
+`0x0c`: an already-held word can be consumed while paused, but no additional
+word is staged until resume. A transfer armed while paused similarly waits.
+A bounded paired run with both status changes again created `/dev/snd/MPL1`
+from the original `io-audio` driver. The guest `wave` process opened the
+original warning WAV and `/dev/snd/`, and remained blocked; the hardware
+trace still recorded only the initialization DMA word `0x00000007`, with
+no subsequent channel-3 staging. The WAV process was stopped and the paired
+guests shut down explicitly. The bounded audio observer exited with status 1
+on that deliberate shutdown, so this was not an audio-endurance pass.
+Neither status readback nor DMA progress fields alone clock the TX FIFO.
+The modeled TX DMA also stops staging when the global DMA controller or its
+APBIF TX channel is disabled, and resumes once both are enabled. A word
+already in the modeled slot remains available independently of DMA staging.
+Starting a TX channel before either enable is now retained as a deferred
+request rather than rejected; it stages only after both enables are set,
+and stopping the DMA cancels the request without producing completion.
+The modeled slot also remains owned by a DMA channel with unstaged words
+when a pause or disabled gate leaves the slot empty. Another channel cannot
+replace that pending transfer, but may be armed after the first DMA transfer
+ends even if its final word remains in the slot. The next transfer waits
+until that word is consumed, or can be cancelled while waiting.
+Reprogramming the APB pointer while a TX transfer is pending no longer
+redirects its status, pause/resume or cancellation to the new FIFO. The
+pending transfer stays associated with the FIFO selected at start; the new
+register value is retained for a later start. This is not an implementation
+of continuous-mode reload or ping-pong DMA.
+A paired run with that correction reached live control and exposed MPL1
+using the original driver. The warning-tone process remained in SIGWAITINFO;
+the trace again showed only initial MPL and SAD TX words and receive DMA
+armed without input. The tone was stopped and shutdown requested. The
+interrupted audio observer exited with an error, so the run is neither a
+playback nor an endurance pass.
+After the subsequent TX ownership handoff correction, a separate guest-paced
+watchdog run completed at 300.541 RCC guest seconds with all required
+sampled audio threads present and no checked fatal watchdog signatures.
+All 592 DSP samples reported no failure, reset-after-execution or firmware
+exit, and sampled McASP2 TX status was zero. The owner and helpers exited
+successfully. The run still logged 71 distinct CAN PDU timeouts, including
+indexes 68 and 73; it did not test original-driver WAV playback, audible
+output, continuous watchdog health or full HMI readiness.
+The watchdog checker also recognizes the QNX `sloginfo` timestamp and
+severity prefix before its supported RCC failure records. This prevents
+such a prefix from hiding a matching error in a final slog capture; it does
+not establish that every watchdog failure is emitted there. The saved
+endurance logs were rechecked with the extended parser.
+With that enable-order change, another bounded paired-firmware run started
+the original audio driver and exposed MPL1. The original warning-tone
+process remained in SIGWAITINFO, and the trace again showed only the initial
+channel-1 MPL zero and channel-3 SAD word while channel-10 receive was armed
+without input. The test tone was stopped and shutdown requested. The CAN
+replay helper then reported a QMP disconnect during shutdown, so the launcher
+exited with an error; this run is neither a playback nor an endurance pass.
+The private guest-clock replay helper now recognizes that disconnect only
+after a recorded requested shutdown, while unexpected disconnects still fail.
+In a subsequent shutdown check the CAN helper exited normally via its CAN
+socket-close path; the QMP-disconnect race itself was covered by focused
+tests, not reproduced in that check. The audio observer reported an
+incomplete capture after the deliberately early shutdown, so that launcher
+also exited with an error and is not an endurance pass.
+After the pending-DMA ownership correction, a fresh paired run failed its
+original HMI display-management wait before live control was available. Its
+captured HMI log recorded bundle-start exceptions, including an
+SMInterpreter activator failure, and no display-management success line.
+The owner shut down both guests; the run did not reach an audio playback
+check. The log does not establish that the DMA correction caused the HMI
+failure. A fresh repeat reached live control, initialized the original audio
+driver and exposed MPL1, but the warning tone remained in SIGWAITINFO with
+only the initial MPL and SAD TX words and receive DMA armed without input.
+The tone was stopped and shutdown requested; the interrupted audio observer
+reported an incomplete capture. This repeat is not a playback or endurance
+pass, and does not resolve the preceding HMI startup failure.
+The original audio configuration associates MPL1 with eight-channel, 32-bit,
+48-kHz playback, and APBIF channel 0 with the MPL TX path feeding the first
+AMX input. APBIF channel 1 is the separate SAD TX path, so the previously
+observed channel-3 word is not an MPL1 sample. The configuration associates
+APBIF channel 5 RX with synchronization. In a bounded run with DMA byte
+position support, the original driver initialized `/dev/snd/MPL1`, and the
+WAV process opened the file and audio service but remained blocked. The log
+contained an initial zero word from DMA channel 1 to APBIF channel 0 as well
+as the earlier SAD word; neither proves WAV samples reached an output.
+The channel-10 synchronization receive DMA remained armed without input.
+This association identifies a potentially relevant missing input path, not
+proof that it is the only cause of blocked playback. The run was shut down
+deliberately and did not verify audio endurance.
+The configuration routes ADX0 output 0 to both APBIF0 RX (ENT1) and APBIF5
+RX (SYNC). Its ADX0 byte map labels the two output channels ENT1L and ENT1R.
+Thus SYNC shares the configured source with ENT1; it is not evidence of a
+separate synchronization data wire. The configuration alone does not establish
+the external source, sample values, or whether the driver uses those values
+or only the receive cadence. A local disassembly of the driver's
+`sync_thread_cb` shows it updates stream counters and dispatches callbacks;
+that callback itself does not directly inspect the receive-buffer samples.
+The driver's DMA callback also invokes the synchronization trigger for its
+configured sync channel. This supports the importance of actual RX DMA
+progress, but does not establish that no other driver code uses the buffer.
+An armed APBIF receive DMA now reports busy and its latched remaining word
+count while no input is available. It still transfers no bytes, raises no
+completion interrupt and leaves guest memory unchanged; stopping the channel
+or resetting the DMA controller clears that armed state.
+A subsequent bounded repeat with DMA pause/resume support again opened the
+WAV and audio service, observed the same initial zero MPL word and stalled
+with synchronization receive armed. It did not demonstrate routed PCM.
+A paired original-firmware check with the receive status change again exposed
+MPL1, but the warning WAV remained waiting with synchronization DMA armed
+and only the initial MPL and SAD words staged. The guests were shut down
+deliberately; this check established neither playback nor audio endurance.
+A repeat using the global-controller and APBIF enable gating changes reached
+live control and again exposed MPL1. The warning WAV opened the audio service
+and file but remained in `SIGWAITINFO`; DMA logging showed only the channel-3
+SAD initialization word and the initial channel-1 zero word for APBIF0. The
+channel-10 receive DMA remained armed without input. The change fixes gating
+behavior but does not unblock playback.
+An original-driver AXBAR trace also captured nonzero receive-port selections:
+ports 0-3 select bank-0 bits 21-24, port 4 selects bank-1 bit 0, port 8
+selects bank-0 bit 20, and ports 18, 23-25, 27 and 34 select bank-0 bits
+21, 0-2, 8 and 4 respectively. The public Tegra124 device tree identifies
+port 4 as I2S0's AHUB receive CIF; these selections establish programmed
+routes, not which playback branch actually carries samples. No route is
+clocked or mixed by the current model.
+The original board audio configuration also describes I2S5 as an eight-slot,
+32-bit slave and routes its AHUB connection through AMX and ADX. Complete APB
+DMA transfers and that audio path are not modeled; device initialization alone
+does not establish usable playback. These diagnostic runs are not
+audible-output tests.
+The configuration numbers components from one, but its AXBAR appendix names
+hardware instances from zero. Thus APBIF component 1's AMX component 1 is
+hardware AMX0, and the fixed route sends AMX0 to I2S4 (I2S component 5).
+This describes the programmed MPL path, not proof of sample flow, external
+clocking, or connection to an audible sink.
+In the same paired run, a late RCC register sample showed McASP2 configured
+for 32-bit slots with an eight-slot transmit frame and all eight TX slots
+enabled. McASP1's receive configuration also described eight 32-bit slots.
+The slot count and width match MMX I2S5, but this does not establish matching
+serial timing or identify the board's data and clock wiring. Neither sample
+establishes that a McASP instance is connected to I2S5 or provides
+synchronization data.
 No MediaLB frame lock, MOST network lock, MediaLB control replies or
 completion interrupts, or watchdog responses are invented.
 The option defaults off.
@@ -1603,11 +2401,10 @@ contention or watchdog endurance; polling remains disabled by default.
 ### Emulated RCC persistence service
 
 The original MMX `rccpersistencebackend -r /dev/rstp/persistence` talks to
-the RCC PERSISTENCE application on RSTP channel `0x60`. The native RCC path
-is not available: the RCC M4 never enables its UartP link without its
-vehicle peer. The MMX-side `mh2p-rstp` chardev therefore emulates the RCC
-service on that channel. It is a model of the protocol, not the RCC
-application:
+the RCC persistence service on RSTP channel `0x60`; the RCC M4 itself owns
+vehicle coding and identification keys. The MMX-side `mh2p-rstp` chardev
+emulates that service. It is a model of the protocol, not execution of the
+RCC applications or their EEPROM commit lifecycle:
 
 - Reads subscribe and are answered with an update carrying the stored
   value. Accepted writes are stored and answered with the same update, as
@@ -1624,8 +2421,8 @@ application:
   built-in defaults are returned, and RCC-owned keys without a value get
   `PE_IO_ERROR`, like a fresh RCC.
 - Keys owned by the RCC M4 (vehicle coding and identification) are served
-  by the M4 itself on the real unit, from its NvM cache. The emulated M4 boots
-  with a blank EEPROM and so serves its NvM ROM defaults. `--m4-image` with
+  by the M4 itself on the real unit, from its NvM cache. With a blank EEPROM,
+  the emulated M4 serves its NvM ROM defaults. `--m4-image` with
   your own RCC M4 `app-ipu1.xem4` adds those defaults to the catalog (120 keys
   for this firmware). M4 keys without a default get `PE_NO_SUCH_KEY`; leaving
   them unanswered stalls MMX consumers, including the HMI display wait. Four
@@ -1661,8 +2458,398 @@ same boot and again after a restart from the host file, and the HMI display
 wait passed both times. With M4 defaults in the catalog and the original
 launch order, a later private restart initialized every mapping without
 errors and logged only the four `PE_NO_SUCH_KEY` keys above. That covers one
-written key and default M4 data; other consumers, written M4 data and
-endurance remain unverified.
+written key and default M4 data. The separate ModKit fixture below also writes
+and reads one synthetic M4-owned firmware-version value across a restart.
+Other written M4 data, consumers and endurance remain unverified.
+
+#### Native RCC persistence diagnostic
+
+A separate bounded local experiment connected the original MMX backend
+directly to the original RCC M4 over UART, without an `mh2p-rstp` responder.
+With `experimental-uart-efr=on`, diagnostic replay of startup and UART-enable
+reply frames generated by unchanged original SubCPU code enabled the M4
+link. This is not a running SubCPU board or the normal supported launch path.
+
+The original `pc` read a coding bit as 0, wrote 1 and read back 1. Read-only
+tracing showed the native M4 marking its NvM block dirty. A host-constructed
+internal reset-with-persistence diagnostic event then exercised the original
+shutdown handler and `NvM_WriteAll`; it was not an authentic SubCPU shutdown
+or a ModKit workaround. The EEPROM contained the changed coding and a valid
+CRC. Fresh MMX and RCC processes using that retained disposable EEPROM read
+back 1. A separate write without the commit event read back 0 after a cold
+boot. These checks used unchanged original firmware and verified source
+hashes; neither coding data nor persistence replies were synthesized.
+
+Two DRA7 I2C model bugs blocked this path: halfword/word DATA accesses
+incorrectly transferred two bytes instead of DATA[7:0], and ARDY became
+visible before the receive FIFO was drained. The latter truncated a native
+29-byte EEPROM read after 13 bytes, causing CRC rejection and ROM-default
+fallback. Firmware-free regressions cover wide accesses, transfers across
+the 16-byte FIFO boundary and completion interrupt ordering. The programming
+model follows the [DRA72x TRM](https://www.ti.com/lit/ug/spruic2d/spruic2d.pdf),
+section 24.1.5.
+
+Follow-up tests sent actual `gem-reset` and `swup-reset` commands to the
+original MMX OOC resource manager. The original M4 received normal reset
+`0x10` and SWUP reset `0x30`, respectively. Static analysis of that firmware
+shows normal reset selecting the persistence-enabled power flow, while
+SWUP reset selects the flow without persistence. A normal-reset trace also
+reached the original persistence-write request and its 30-second guard.
+These are different reset policies, not interchangeable reboot names.
+
+The end-to-end Update-versus-Post comparison remains inconclusive: the
+minimal MMX startup has not established service-manager alive reporting to
+OOC, and watchdog fallback can replace the requested reset with a fast
+reset. Native service-manager tracing also exposed incomplete startup
+and filesystem-access setup. Clock pacing, original startup ordering and
+startup lifecycle-event checks have not produced a clean durable GEM
+positive control. A failed GEM control must not be presented as evidence
+of real-unit Update behavior, and no watchdog bypass or synthetic commit
+is a validated ModKit solution.
+
+Save-command analysis of the examined P2865 firmware found no exposed
+save/flush option in `pc`; `-s` and `-S` subscribe to changes. The generic
+`IPersistenceA.flush` operation does exist, but coding namespace `0x5F22`
+maps to the `asi.persistence` RCC backend. Its partition-flush implementation
+only queues a local `Engine event ok()` acknowledgement, without requesting
+a backend write or M4 NvM commit. A successful generic flush is therefore
+not a coding-durability check. Filesystem `sync` and the backend's diagnostic
+file `fsync` calls must not be confused with that commit either.
+
+The original UpdateManager's normal-mode reboot path first selects normal
+mode, but still sends `swup-reset` to OOC. Selecting the next boot mode and
+selecting the persistence policy for the current reset are separate actions.
+This connects the updater to the no-persistence reset policy above; it is
+static evidence for the examined firmware, not a completed real-update
+reproduction or a cross-firmware guarantee.
+
+A further native probe sent the original `active` notification to
+`/dev/rmgr/swup` and `swup-start` to `/dev/ooc/system`, then wrote coding and
+requested GEM. OOC accepted the request as normal reset `(1, 0, 8)`, the M4
+received `0x10`, and shutdown began with the update state on. Static OOC
+analysis also shows that its SWUP-runmode admission guard does not reject
+GEM's source. Neither result establishes an updater-completion interlock.
+This fixture still reported normal OOC runmode, rather than a complete
+UpdateManager transaction; SWDL metadata writes failed, a later fast reset
+occurred, and the coding EEPROM CRC remained invalid. It does not validate
+GEM durability or interruption safety during an actual update. A reset
+inside an Update hook could preempt the hook's return and updater
+bookkeeping, so it is not a validated substitute for Post.
+
+Interrupted-update analysis of the original P2865 script installer found
+two separate completion boundaries. Its JobManager writes `RUNNING` to
+the instance's `/mnt/persist_new/swup/script-<installer-name>.txt` journal
+before executing a script, and writes the returned status afterward.
+The script runs through `/bin/sh`; only a zero return sends the original
+installer's module-finished acknowledgement. The recipe-completion path
+renames its journal with a `.done` suffix and calls `sync()`.
+
+The original script setup reconstructs jobs, loads that journal, and
+starts asynchronous execution. Journal loading changes saved `RUNNING`
+and `FAILED` jobs to `TODO`; execution selects `TODO` or `INTERRUPTED`
+jobs. Thus, **if the updater retries the unfinished script**, its job can
+run again from the script's entry, rather than resume after the interrupted
+command. Script side effects are not thereby rolled back. An unconditional
+GEM request could repeat on each retry; an actual reset/retry loop has not
+been demonstrated, and neither journal durability across that reset nor
+automatic retry selection is established by this static trace.
+
+The updater also has separate transaction records: its `done()` path
+saves state under `/mnt/misc1/swup/done.txt`, then deletes the pending
+`save.txt` record and its backup/checksum companions. An examined recovery
+path checks `save.txt` and `save.txt.emr` and reports interrupted updates.
+These records and the installer's finish acknowledgement are not completed
+merely by requesting GEM.
+
+A disposable original-service bring-up now runs the original updater,
+version manager, content detector, GUI server and FBlock manager, using
+the original SWUP filesystem at `/mnt/swup` and diagnostic QNX prefix
+links for missing installer paths. Enabling the `SWUP` console trace
+exposed the updater's initialization gate: it connected ContentDetector,
+VersionManager, CarTime and FBlockService, but still reported missing
+Guiserver, Diagmanager, Dtc, Powermanager and Fecmanager interfaces.
+The initial persistence-only fixture also lacked `/dev/rmgr/swup` and
+`/dev/ooc/system`. A later fixture starts original runmode manager/OOC and
+explicitly selected original download persistence, diagnosis and FEC jobs.
+It connects the updater's PowerManager, diagnosis/DTC and FEC interfaces,
+but not all simultaneously: diagnosis/DTC disconnect before FEC connects.
+Setting `MINGUI_RESOURCES` to the original `/mnt/swup/usr/share/mingui`
+gets GUI startup past resource initialization; it then fails to access
+`/dev/screen` and create the default display. A subsequent diagnostic
+graphics run starts the original screen/display-manager stack and an
+owned host renderer, which links original shader programs and swaps
+frames. The original GUI server then terminates with SIGSEGV in string
+assignment with a null reference, rather than the earlier missing-screen
+error. Those earlier runs also report missing
+service-manager/sentinel watchdog activity and request FAST resets.
+Further local startup debugging identified the unchecked GUI
+`getenv("QB_BL")` input. Providing an explicitly diagnostic bootloader
+label removes that null-input fault. Starting the service manager before
+graphics, running graphics/updater processes at priority 10 rather than
+the diagnostic shell's inherited priority 30, and loading graphics
+drivers against the diagnostic boot image's libraries keeps original
+service-manager heartbeats and GUI service connections alive in the
+bounded follow-up. Watchdogs are not disabled; the follow-up observes
+neither the prior SIGSEGV/SIGBUS nor an OOC watchdog reset.
+
+The updater then reaches its required interface mask (`0x37e`), despite
+still listing Guiserver as missing at that gate. Its separate RCC-mode
+handshake remains blocked: FBlock sends
+`01 00 03 00 00 00 01 00` on RSTP update channel `0x70`, receives no
+application-channel reply, and times out waiting for RCC mode. Repeated
+`RCCEmergencyStateGet` calls return the cached unknown value `255`.
+The catalog peer has no update-channel application handler; transport
+acknowledgements do not supply RCC mode.
+
+A separate paired test now starts the original MMX updater against the
+original RCC `/App/SWUP`, original `IPC_APP` and original M4 over native
+UART, without the catalog responder or a GUI. Required updater interfaces
+connect and native persistence reads work, but FBlock still times out
+waiting for RCC mode after about 15 seconds and the updater still sees
+`255`. The RCC SWUP process remains alive; merely launching it does not
+establish that its original initialization/IPC handshake has completed.
+No ready-state or installer-success response is fabricated to pass this
+gate. The original RCC SWUP initialization/handshake is the remaining
+concrete bring-up blocker, not evidence that GEM interrupted an update.
+
+Actual boot runmode remains normal despite the SWUP-active notification.
+Both startup approaches remain diagnostic, not native download-mode boot.
+No complete original update transaction or reset-induced
+interruption/recovery comparison was reached; failed-update, automatic
+retry, recovery-screen and boot-loop outcomes remain unverified.
+
+A separate disposable actual-ModKit core-hook A/B experiment now runs the
+same Update coding write with and without a subsequent genuine
+`gem-reset` request. Both variants complete the unchanged packaged core
+installer, stage Post, and execute Post on a harness-controlled cold
+restart with the same case's media. Original OOC receives the candidate's
+GEM request and logs `RESET_TYPE_NORMAL`; the Update hook nevertheless
+returns and core installation continues. This does not demonstrate a
+completed hardware reset, native M4 coding durability, or interruption of
+the original updater. In particular, retained coding in the catalog-backed
+peer cannot validate the vehicle's reset-time persistence policy.
+The catalog backend saves changed persistence values as part of handling
+the write request itself, not at M4 `NvM_WriteAll`. Its PWRMAN handler
+parses events and publishes clamp/power inputs but does not implement MMX
+hardware reset. Both cold restarts in this comparison were explicitly
+performed by the harness, not caused by GEM.
+
+A stronger local actual-ModKit experiment uses the original native RCC/M4
+transport and EEPROM, without the catalog responder. All three cases use
+the same unchanged core package and coding write, with paced MMX/RCC
+clocks. Each requires a QMP RESET event and a fresh original MMX kernel
+boot banner; separate fresh MMX/RCC processes then read coding through
+the original `pc`, without running Post:
+
+| Native test | Warm coding | Fresh cold coding | Post staged before cut |
+| --- | --- | --- | --- |
+| Core completes, no persistence commit, forced reset | 1 | 0 | Yes |
+| Original M4 receives GEM; force reset at an Update test barrier | 1 | 0 | No |
+| Core completes; diagnostic internal persistence-enabled shutdown event, forced reset | 1 | 1 | Yes |
+
+The initial coding value is 0 in every case. Only the diagnostic positive
+control produces a valid coding EEPROM CRC. The first two cases leave
+the coding EEPROM block erased; its raw set bits are not retained coding.
+In the GEM-cut case the M4 logs raw reset type `01` and encoded request
+`0x10`, with no later MMX fast-reset event in the captured interval. The
+Update hook is deliberately held at a test barrier, and neither its core
+completion file nor staged Post exists when the reset is injected.
+
+This demonstrates real loss versus retention and an actual cut inside
+ModKit Update, not merely acceptance of a reset command. However, the
+reset is **host-injected before native shutdown completion**, not an
+automatically completed GEM reset. The diagnostic commit control is not
+a genuine GEM control or a proposed ModKit workaround. Native SubCPU
+power sequencing and a complete original updater transaction remain
+unverified; these results do not establish updater retry/recovery behavior
+or show that a normally completed GEM fails to save coding.
+
+An uninterrupted native follow-up now lets the genuine GEM shutdown run
+through its original timers, without a host reset or diagnostic commit
+event. Original signed Sentinel manifests and original process-notification
+services are available before core installation; watchdogs are not disabled.
+The same Update coding write reads back as 1, the unchanged core completes,
+and Post is staged but not executed.
+
+In that run, the M4 receives GEM at 70.278 seconds and generates its own
+`EV_POWERCTRL_INF_ALLAPP_SHUTDOWN(1,1)` at 204.360 seconds. Native tracing
+observes the original `NvM_WriteAll`, and the coding block obtains a valid
+CRC with the requested bit set. A separate fresh original MMX/RCC pair,
+using the exact retained media and no ModKit/Post hooks, reads 1 with
+original `pc`. The save sequence therefore occurs about 134 seconds after
+the initial GEM request in this fixture, not when the command returns.
+Original guard timeouts occur along this path; this is not a recommended
+vehicle sleep duration or proof of a fully healthy shutdown.
+
+A matched no-GEM wait control uses the same startup, core, Update write
+and SWUP-active notifications, omitting only the GEM command and markers:
+
+| Uninterrupted native test | Warm coding | Valid coding CRC | Fresh cold coding |
+| --- | --- | --- | --- |
+| Update write followed by genuine GEM | 1 | Yes | 1 |
+| Same Update write, no GEM command | 1 | Yes | 1 |
+
+Crucially, the control independently receives an original NORMAL reset
+request (`RESET_TYPE_NORMAL (1, 1, 2)`, encoded `0x11`) and subsequently
+commits too. The GEM case also receives that additional NORMAL request;
+it does not cancel the original persistence-enabled shutdown. This is
+not a clean no-reset negative control, and the source of the independent
+request has not been established. The comparison demonstrates actual
+native saving and cold retention with GEM in Update, but does **not**
+establish that GEM alone is necessary or sufficient to fix vehicle
+Update-phase coding loss.
+
+These are actual ModKit Update hooks in a diagnostic **normal-mode**
+startup with original SWUP-active notifications, not a complete original
+UpdateManager transaction or download-mode boot. Automatic hardware reset,
+updater interruption/recovery, complete native SubCPU sequencing and other
+firmware versions remain unverified. ModKit Post coding remains unchanged.
+
+### Local ModKit install/restart check
+
+[check_modkit.py](check_modkit.py) is a bounded **local experiment**, not an
+upstream contribution or a complete SWUP/HMI launcher. It requires your own
+original P2865 assets and an experimental ModKit ZIP; none are redistributed.
+It uses the rebuilt local emulator, original QNX drivers, RSTP backend,
+mapper/broker, tracing, service manager and managed Persistence Service.
+It does not replace `pc`, `showimage` or firmware services with success stubs.
+
+For local fixtures that additionally start OOC, `--pace-clock` selects
+`icount` shift 1 with idle clock pacing, rather than the default unpaced
+shift 0. This avoids artificial idle-time leaps and allows bounded Post
+waits in the comparison fixture. It does not fix missing native watchdog
+activity or add hardware reset handling.
+
+The checker:
+
+- Clones an app-only disk made by [prepare_mnand.py](prepare_mnand.py);
+  source media are opened read-only. Other disk layouts are rejected.
+- Adds disposable volumes with the original logical numbers for app `.1`,
+  SWUP `.2`, misc1 `.4`, persistence `.5`, IRC `.6` and OTA `.16`.
+  Sizes and unused volumes are synthetic. Test payload `.7` and media `.17`
+  are diagnostic additions, not physical SD/USB emulation.
+- Loads the original stage-two IFS and starts a persistence-only original
+  service-manager configuration. Only the diagnostic configuration copy
+  bypasses the enforcer executable prefix.
+- Writes the explicitly synthetic bench train `MH2p_ER_POG35_P2865`, padded
+  to 25 bytes, through the original persistence writer to M4-owned
+  `46924065:401`. It compares the complete original `pc` readback.
+- Manually stages the ZIP's supported FileCopy operation, then runs the
+  **unchanged core installer**. It checks managed-file integrity and
+  independently supplied expected hashes.
+- Starts a fresh QEMU process with the same disposable disk and RCC store,
+  **without rewriting that key**. It checks the firmware value, installed
+  boot guard, target hashes and original service-manager process. It does
+  not manually install the boot wrapper.
+- Retains input hashes, commands, UART/QEMU logs and a scoped `result.json`.
+  Failed guest checks produce a nonzero host exit; temporary media and
+  owned QEMU processes are cleaned up.
+
+The diagnostic observer shell uses
+`diagnostic_shell(image, fs_offset, priority=30)`; its default remains
+unchanged when priority is omitted. Priority must be an integer from 1 to 63.
+Guest scenario scripts run at priority 10. This is not a scheduling or
+watchdog-endurance test.
+
+Example, from the checkout root, for the current experimental Global_5GHz
+sample and original P2865 inputs:
+
+```sh
+python3 tools/mh2p/check_modkit.py \
+  --media /private/p2865-shell \
+  --mnand /private/p2865-mnand/mnand.bin \
+  --swup /private/swup.img \
+  --package /private/MH2p_SD_ModKit-Experimental-Global_5GHz.zip \
+  --mcc-xml /private/mcc_countrycode.xml \
+  --service-config /private/original-production-config \
+  --rcc-catalog /private/catalog-provisioned-m4.txt \
+  --expected-file /mnt/app/eso/bin/apps/connectionmanager=3cf7c19a275bf50f9da421be00440c3f15e15c211e479528ec4e6fd2d5432e11 \
+  --expected-file /mnt/misc1/connectivity/mcc_countrycode.xml=ad6d3b960919db97ecf7786d741ecdb98f9ebf7b02242c3227234b63653e90e2 \
+  --output /private/new-modkit-fstab-report
+```
+
+The boot directory must contain prepared `startup.bin`, `board.dtb` and
+their matching manifest. The configuration directory supplies original
+`servicemgr.json` and `dsistartup.json`. Generate the RCC/M4 catalog as
+described above. Expected hashes must be calculated independently for the
+specific mod/firmware, not copied from the tested guest.
+
+The default `fstab` profile applies the
+firmware mount table's `noexec,nosuid` options to the test data volumes.
+The earlier sample ZIP SHA-256
+`1298ef7335a9ccfedbb8722cf8a8cf9bee09955c2a47214b9cd8997c7767677f`
+failed because staged `native_sha256` and `native_io` could not execute from
+`/mnt/persist_new`. The updated ModKit copies shared helpers to owned executable
+app storage, invokes Java scripts through `ksh`, and runs Patch helpers/probes
+from verified private executable snapshots with their sibling resources.
+It does not relax staging/OTA mount permissions.
+
+Updated sample SHA-256
+`196d214fd59dcd9480c374361aaecb34a65d251dd7185b4cf96d0b4c2c31b5ff`
+passes the core installer, independent P2865 binary/XML hashes and installed
+boot guard across a cold restart. The checker also confirms that direct
+execution from staging **and** OTA still fails with `Permission denied` in
+both boots, recorded as `noexec_enforcement_verified: true`. It checks that
+private executable snapshots were cleaned up. The profile is based on the
+mount table; it does not establish every mount option used by a real SWUP run.
+
+For dependency/boot experiments only, explicitly add
+`--mount-profile executable-bench` and choose a new output directory.
+That relaxed profile is no longer needed for the updated core. Its results
+alone are **not** evidence of `noexec` compatibility or readiness for deployment.
+
+The optional display check uses original Screen/DisplayManager, stock
+`showimage` and the unchanged packaged postscript after the core/restart checks:
+
+```sh
+# Add these options to the checker command above:
+--probe-display \
+--graphics-media /private/rebuilt-graphics-build \
+--renderer /private/mh2p-glhost \
+--shader-cache /private/original-program-cache
+```
+
+All four options are required together. Build the renderer with
+[glforward/build_host.sh](glforward/build_host.sh). Rebuild the separately
+prepared diagnostic graphics IFS with
+[build_graphics_development.py](build_graphics_development.py); an older adapter
+rejects the BGRA pixmaps used by the stock JPEG path. These additions replace
+only diagnostic adapters, not original firmware services. The DTB still comes
+from `--media`. The pixel check additionally requires Pillow on the host.
+
+The checker connects and owns the graphics renderer, enables the existing
+experimental SOR/DC/VIC/GPU initialization profile, and supplies the original
+image configuration and codec-library search path. In particular, VIC firmware
+execution must be enabled: the upload-only default rejects the driver's Falcon
+CPU-start write. The earlier capture crash was an incomplete diagnostic
+configuration, not evidence that the emulator lacked display support.
+
+BGRA imports now convert channels at the guest/Mesa boundary, preserving alpha
+and native storage. They use the verified guest-copy path because the bridge
+DMA descriptor has no channel-order field. RGBA DMA behavior is unchanged.
+
+The checker waits for actual native display-controller frames, not a fixed
+sleep or just a successful client exit. It compares the visible splash against
+an independent decode of the packaged JPEG, allowing at most three levels of
+error per RGB channel, and requires `showimage h 0` to clear the splash to
+black. `before.ppm`, `splash.ppm`, `hidden.ppm`, renderer logs and input hashes
+are retained. It then checks the unchanged postscript's success log and managed
+file hashes. Background scenario scripts keep the observer responsive; failures
+and timeouts remain failures rather than fake `showimage` success.
+
+The combined strict P2865 fixture passes core installation, cold restart,
+native splash display/hide and the unchanged packaged postscript with sample
+SHA-256 `196d214fd59dcd9480c374361aaecb34a65d251dd7185b4cf96d0b4c2c31b5ff`.
+The 1920x720 native splash frame differs from the independent JPEG reference by
+at most one RGB level per channel; hiding it clears the frame completely.
+Both expected Global_5GHz outputs remain correct afterward, and staging/OTA
+`noexec` enforcement remains verified. No ModKit runtime change was needed
+for these display repairs.
+
+Neither profile exercises original UpdateManager/FileCopy orchestration,
+signature acceptance, a healthy normal HMI, Native shim interposition, RF or
+wireless CarPlay. Automatic uninstall and interrupted-update scenarios are
+not yet included in this checker.
 
 ### MOST video and cluster research
 
@@ -1697,6 +2884,1666 @@ backend, phone compatibility or physical-unit installation safety is claimed.
 The separately generated CarPlay ModKit package and all firmware-derived
 payloads are excluded from emulator publication.
 
-Release follow-up remains: resolve native watchdog failures, prove
-endurance and cold-start behavior, consolidate a user-reproducible paired
-launcher, then validate a clean build and honestly scoped release.
+### Latest bounded watchdog repeat
+
+On 2026-11-29, a second isolated paired run with the corrected, bounded
+channel-6 scheduling gate reached 300.078 RCC guest seconds. The gate observed
+the real channel-6 state already open before task 22 registered. All 19,846
+task-22 sends returned, all 1,080 DSP samples were free of failed, reset-after-
+execution, or firmware-exit flags, the required audio-thread and slog captures
+completed, and all helpers and the owner exited zero. No checked fatal RCC,
+MMX, or M4 watchdog signature was found. This corroborates the earlier 300.253-
+second pass, but the host-side gate is a scheduling workaround, not
+proof that the underlying startup race is fixed or that indefinite operation
+is reliable.
+
+The repeat still recorded 71 distinct CAN PDU timeout indexes. Its fixtures
+were diagnostic-only, and full HMI display readiness and audible playback
+were not verified. The missing CAN profile and source audio remain separate
+validation gaps; no traffic or audio was synthesized to mask them.
+
+For iteration, the private runner now offers a 10-120 guest-second watchdog
+smoke window (`--watchdog-smoke-seconds=N`), separate from the unchanged
+300-second endurance mode. A 20-second smoke completed after 29.769 RCC guest
+seconds from boot; all 450 traced task-22 sends returned, and no selected fatal
+RCC, MMX, or M4 watchdog signature appeared. The channel-6 gate observed the
+channel already open, so this run did not exercise its waiting path. The smoke
+used the private deferred-OOC launcher option; the service manager started
+about 1.84 host seconds after the OOC phase. This is harness sequencing, not a
+firmware fix. The private paired launcher now enables both the bounded
+channel-6 gate and deferred OOC sequencing by default; neither disables a
+watchdog or changes guest memory. The smoke is not an endurance or
+full-HMI/audio-readiness result.
+A subsequent 10-second smoke through those defaults observed 20.156 RCC guest
+seconds from boot; all 439 task-22 sends returned, no selected fatal watchdog
+signature appeared, and all paired helpers exited zero. The gate again saw the
+channel already open, so this validates launcher wiring, not a closed-channel
+wait or the underlying race.
+
+The private startup-only observer was changed to stop after
+the channel gate and four successful task-22 sends without waiting for HMI
+control readiness; an optional `--watchdog-smoke-seconds=N` can then check
+watchdogs over a bounded RCC guest-time window. Its orderly stop closes helper
+QMP clients before terminating the paired owner. With two-host-CPU affinity,
+no deferred OOC start and a five-second injected channel-open delay, a
+startup-only run exercised the gate for 5.004 host seconds and recorded four
+successful sends. This did not observe a subsequent watchdog interval.
+
+A separate two-host-CPU, no-deferred-OOC run with the same delay exercised the
+gate for about 1 ms, then failed its 10-second guest-time observation when the
+MMX service-manager-alive watchdog fired at about 163 host seconds. Deferred
+OOC sequencing remains the default workaround for that separate failure. With
+deferred OOC and the same host affinity, a 10-second guest-time startup smoke
+completed 10.012 RCC guest seconds after the first four successful sends,
+without a selected fatal RCC, MMX or M4 watchdog signature or a traced
+task-22 exit/watchdog entry. In that run the gate saw channel 6 already open
+(1 µs wait), so it did not exercise the closed-channel path. The owner and
+helpers were stopped intentionally after the observation window. These
+bounded experiments improve startup diagnostics but do not establish an
+underlying firmware fix, full HMI readiness, audio playback, or endurance.
+
+The next combined two-host-CPU run kept the five-second channel-open delay,
+the task-22 registration gate and the ten-guest-second watchdog window in one
+experiment. The gate waited 5.003 seconds, all first four task-22 sends
+returned successfully, and the observer then covered 10.011 RCC guest
+seconds without a selected fatal RCC, MMX or M4 watchdog signature or a
+traced task-22 exit/watchdog entry. The run took about 413 host seconds and
+stopped the owner and helpers intentionally after the bounded observation.
+This validates the diagnostic gate and short observation together, but does
+not demonstrate a firmware-level fix or endurance.
+
+Repeating that test with four host CPUs did not reach the gate's wait path:
+the channel was already open when task 22 registered. The startup observer
+rejected that run rather than counting it as a closed-channel test. Forcing
+the race with this delay therefore still depends on the constrained
+two-host-CPU schedule.
+
+The private tracer now records `task22_channel6_coverage` with an explicit
+`observed_closed` flag. Startup race tests require that flag, not a nonzero
+hook duration: an already-open state can take 1-2 microseconds to read and
+must not be counted as a closed-channel wait. Older records without the
+coverage flag cannot satisfy the new test. For a combined race/endurance
+experiment, `MH2P_REQUIRE_TASK22_CLOSED_CHANNEL=1` applies the same coverage
+requirement to the existing endurance observer without shortening its
+300-guest-second target or removing its final thread and slog captures.
+The deliberate `MH2P_TRACE_DELAY_CHANNEL6_US=5000000` delay is only for
+reproduction, not part of the default launch.
+
+Two subsequent endurance attempts met this explicit coverage requirement
+(both observed a closed channel, waited about five seconds, and completed
+the initial task-22 sends), but neither completed endurance. The first
+timed out executing MMX graphics startup under two-host-CPU affinity. In the
+second, the paired owner and its identified QEMU/GL-host threads were restored
+to all twelve available host CPUs after the gate succeeded; MMX startup
+commands completed, but the original HMI display-management wait timed out.
+Neither attempt reached control readiness or the observer's endurance
+interval. No selected watchdog signature or task-22 exit/watchdog entry was
+found in the captured logs. These are failed overall runs, not endurance
+passes; the existing HMI checks were not bypassed to make them pass.
+
+Automatic HMI failure archives from the next bounded startup identify an
+`ATIPHMIPAG2p` exception: `HMIRegistry` receives a null `HMIService` reference.
+This does not establish a missing bundle dependency. Inspection of the
+original variant activator shows that it registers that service before
+calling the initialization that fails. The original framework can queue
+registrations while another registry change is in progress. A bounded
+host-only reproduction using the unmodified original registry bytecode
+confirmed that a blocked service listener makes a subsequent registration
+return before lookup can find it: the immediate `getService` throws the same
+null-reference exception, and lookup succeeds after the listener is released.
+This verifies a possible mechanism, not that it caused the guest exception;
+concurrent startup remains under investigation. The display
+wait now stops immediately on the original core-bundle failure log instead
+of consuming the remaining 180 polling attempts. Its verifier rejects that
+failure even if a display-success line is also present. Other bundle errors
+do not independently change this display-readiness check.
+
+With the same private paired defaults but one MMX vCPU, the next cold start
+observed the original display-management success line and reached control
+readiness. Its bounded watchdog smoke then advanced from 363699 to 699809
+RCC counter ticks (10.257 guest seconds after control readiness), with no
+selected fatal watchdog signature, and the owner and all helpers exited
+zero. This is a successful startup comparison, not proof that one vCPU
+eliminates the registry race: the host-only reproduction also fails under
+single-host-CPU affinity. The private launcher's `MH2P_MMX_CPUS` override
+permits this comparison. After the covered endurance pass below, the private
+launcher's default was changed to one MMX vCPU; setting `MH2P_MMX_CPUS=2`
+retains the previous diagnostic configuration.
+The subsequent `native-watchdog-task22-singlecpu-endurance-20261130-e`
+combined run completed the existing endurance target. It explicitly observed
+channel 6 closed, waited 5.011 host seconds for the real open state, and
+completed the first four task-22 sends before releasing the paired owner's
+identified threads from two-host-CPU affinity to all twelve allowed host
+CPUs. The MMX guest retained one vCPU. Original HMI display initialization
+succeeded and control became ready. The RCC counter reached 300.174 guest
+seconds from boot, including 288.279 seconds after control readiness.
+All 21007 traced task-22 send entries had matching returns; final watchdog
+checks found no selected fatal RCC, MMX or M4 signature or traced task-22
+exit/watchdog entry. Final thread and slog captures completed with no missing
+required audio/watchdog threads. Across 508 DSP samples there was no recorded
+backend failure, firmware exit, or reset after execution. The owner and every
+helper exited zero after intentional shutdown.
+
+This is a covered, bounded endurance pass for that private configuration,
+not an all-two-host-CPU pass, proof that the startup race is eliminated,
+full HMI readiness, or audible playback. It took 86.53 host minutes because
+the existing DSP pacing slowed RCC virtual time; no guest-time threshold
+was reduced to obtain the result. The launch, explicit coverage, affinity
+release, observer result and final captures remain in that experiment's
+directory.
+
+For this local experiment installation, the persistent private launcher is
+`/path/to/private-tools/run_mlb_compat.sh`.
+It now defaults to one MMX vCPU, deferred OOC sequencing, the bounded
+task-22 channel gate, and the unchanged endurance observer. Give each run a
+new name, for example:
+
+```sh
+private=/path/to/private-tools
+bash "$private/run_mlb_compat.sh" my-watchdog-endurance
+```
+
+The normal command does not inject a channel-open delay or constrain host
+affinity. To reproduce the closed-channel test, use the separate controller;
+it deliberately injects the five-second delay and releases only its owned
+processes' affinity after observing the gate and four successful sends:
+
+```sh
+export PYTHONPATH="$private:$PWD/tools/mh2p"
+python=/path/to/venv/bin/python3
+"$python" "$private/run_task22_covered_endurance.py" my-covered-endurance
+```
+
+For a quicker cold-start check, append `--watchdog-smoke-seconds=10` to
+either command. With the covered controller this still requires a genuinely
+closed channel, recovery, original HMI control readiness, and ten subsequent
+RCC guest seconds. It does not substitute for the full endurance result.
+Neither command disables firmware watchdogs or establishes full HMI/audio
+functionality. This remains private debugging tooling, not an upstream
+contribution or a portable release package.
+
+The first follow-up covered cold-start attempt
+(`native-watchdog-default-coldstart-20261130-f`) saw channel 6 already open
+and completed its initial sends. The controller rejected it for lacking
+closed-channel coverage and stopped the run before HMI validation. This is
+neither a watchdog failure nor a second covered pass; the artificial delay
+still does not deterministically reproduce the race. A normal default
+cold-start check must not require this diagnostic coverage.
+
+The normal default command was then verified in
+`native-watchdog-default-coldstart-20261130-g`, without an injected delay,
+CPU-count override, or host-affinity intervention. Original display
+initialization and control readiness succeeded, followed by 10.528 RCC
+guest seconds of watchdog observation. Final watchdog and task-22 checks
+passed, all 37 DSP samples were free of the monitored failure/reset/exit
+conditions, and the owner and every helper exited zero after intentional
+shutdown. Channel 6 was already open, so this validates the persisted normal
+defaults rather than adding closed-channel coverage. Together with the
+covered endurance run, this establishes the tested private watchdog
+workaround, not a firmware repair or an unlimited-reliability guarantee.
+The focused observer, readiness and covered-launcher regression suite
+contains 59 passing tests.
+
+### Measuring the private DSP pacing bottleneck
+
+The next two bounded cold starts measured performance without changing the
+backend, cycle budget, clock policy, watchdogs, or ten-guest-second
+post-readiness smoke threshold. Kernel `perf` access was denied by the host;
+the existing DSP counters and userspace host-sampling plugin worked without
+changing system permissions.
+
+* `native-watchdog-dsp-profile-20261130-h`: 33 complete timing intervals
+  covered 336.3 host seconds. DSP steps occupied 240.24 seconds (71.4%),
+  including 7.29 seconds in host-memory callbacks (3.03% of step time).
+  Throughput was 2.740 million emulated DSP cycles per host second, with
+  1.304 ms average for each 5000-cycle step. Adaptive clock-rate samples
+  had a median and final value of 5%.
+* `native-watchdog-dsp-sample-20261130-i`: userspace sampling and counters
+  independently measured 2.760 million cycles per host second and the same
+  1.303 ms average step cost. Among 23338 samples attributed to the backend,
+  the leading nearest text symbols were `Cpu::step` (13.06%),
+  `Cpu::decode_new` (12.64%), `Cpu::cycle_boundary` (11.35%),
+  `Fabric::tick_device` (10.15%), and `Cpu::commit_due_writes` (7.12%).
+  The sampler reported no dropped samples.
+
+These are not call-stack profiles: samples combine the main loop and vCPU
+threads, symbol ranges include inlined work, and libc lock/futex samples
+must not be attributed to the DSP without thread/caller evidence. DSP step
+timing includes final BQL reacquisition, while callback timing includes BQL
+acquisition. The measurements identify interpreter/device-cycle work as the
+next profiling target, rather than supporting a speculative shared-memory
+fast path. They do not demonstrate a speedup.
+
+Both original HMI startups and bounded watchdog observations passed; all
+helpers and owners exited zero. Generated `dsp-profile-summary.json` reports
+remain alongside their raw experiment logs. To reproduce:
+
+```sh
+MH2P_DSP_STATS=1 MH2P_DSP_PACE_LOG=1 \
+    bash "$private/run_mlb_compat.sh" my-dsp-timing --watchdog-smoke-seconds=10
+"$python" "$private/summarize_dsp_profile.py" \
+    /path/to/private-data/my-dsp-timing/rcc-qemu-stderr.log
+
+MH2P_DSP_STATS=1 bash "$private/run_mlb_compat.sh" my-dsp-sampling \
+    --watchdog-smoke-seconds=10 --rcc-host-sample
+"$python" "$private/summarize_dsp_profile.py" \
+    /path/to/private-data/my-dsp-sampling/rcc-unimplemented.log \
+    --backend /path/to/private-backend/libc64xemu_backend.so
+```
+
+Only complete timing intervals are aggregated; missing diagnostics,
+nonpositive timing totals, missing backend symbols/samples, and dropped
+host samples produce errors rather than an empty success report. The
+focused suite including profile-summary tests contains 63 passing tests.
+
+### Initial private DSP optimization trials: not promoted
+
+Two isolated backend experiments retained the original firmware, 5000-cycle
+step budget, adaptive clock policy, watchdogs, and ten-guest-second
+post-readiness smoke threshold. The original backend checkout and the primary
+QEMU worktree were not edited. Both experimental source snapshots and their
+exact patches remain in the private session files, not in this preview.
+The launcher gained `MH2P_DSP_BACKEND` for explicit experiments; at this stage
+its default remained the previously endurance-tested `target-exit-cause` backend.
+
+The first experiment skipped dormant, unscheduled SYSCLK3 device work while
+still advancing the edge and performing full interrupt sampling. It excluded
+dirty peripherals, active device-level blocks, asserted levels, combiners,
+and due deadlines. Five new regressions covered edge accounting, deadlines,
+pending event reception, dirty/level/combiner refresh, and comparison against
+full ticks. Nevertheless, its first apparent performance gain did not survive
+a reversed-order control:
+
+| Run suffix, in execution order | Backend | Host seconds for RCC guest seconds 12-19 |
+| --- | --- | ---: |
+| `idle-tick-baseline-20261130-j` | Unchanged rebuild | 142.08 |
+| `idle-tick-candidate-20261130-k` | Idle-edge skip | 131.61 |
+| `idle-tick-candidate-repeat-20261130-l` | Same candidate | 133.94 |
+| `idle-tick-baseline-repeat-20261130-m` | Same unchanged rebuild | 130.40 |
+
+These are suffixes of `native-watchdog-` run names. The candidate was about
+7.4% faster in the first pair but about 2.7% slower in the reversed pair.
+The unchanged controls themselves varied by about 8.2%. The idle-edge
+optimization was therefore rejected rather than promoted on the first result.
+
+A separate writeback experiment moved floating-point flag collection outside
+the eight-bit saturation loop: the first collection already consumes all due
+flags, so seven further collections are redundant. Its added regression
+checked overdue/current/future flags, simultaneous control-register clears,
+sticky flags, and execution both with and without saturation. The
+`native-watchdog-writeback-candidate-20261130-o` window took 127.73 host
+seconds versus the recent control's 130.40 seconds. That single 2.0%
+difference is within the observed control variation and is not an established
+speedup. This candidate also remains isolated and is not the launcher default.
+
+All five completed controls/candidates passed original display initialization,
+control readiness, and at least ten RCC guest seconds of post-readiness
+watchdog observation. Independent final checks found no monitored watchdog
+failure or DSP backend failure/reset/firmware-exit; all owners and helpers
+exited zero after intentional shutdown. Channel 6 was already open in these
+runs, so they add no closed-channel race coverage or candidate endurance
+claim. They do not establish full HMI readiness or audible playback.
+
+The first writeback attempt, `native-watchdog-writeback-candidate-20261130-n`,
+failed before readiness because a process-monitor sleep-exit line preceded
+the service-manager JSON readback. It is not counted as a passing run.
+The private parser now accepts only that exact observed prefix grammar,
+in addition to the previously supported exact `cat` suffix. Unrecognized
+prefixes, interleaved diagnostics, damaged JSON, and extra JSON still fail;
+the decoded configuration must still exactly match the transferred object.
+The actual failed capture was replayed successfully against that equality
+check before rerunning the native test.
+
+The private `compare_dsp_progress.py` makes future comparisons repeatable:
+
+```sh
+"$python" "$private/compare_dsp_progress.py" \
+    /path/to/private-data/native-watchdog-idle-tick-baseline-repeat-20261130-m \
+    /path/to/private-data/native-watchdog-writeback-candidate-20261130-o \
+    --guest-window 12 19
+```
+
+It checks the completed smoke threshold and all recorded DSP failure states,
+rejects counter/time/cycle regressions, invalid values and missing window
+coverage, then interpolates host time and executed DSP cycles at identical
+RCC counter positions. Endpoints in these captures have approximately
+ten-host-second sampling brackets; interpolation is not exact timing.
+The seven-guest-second windows each executed about 348 million DSP cycles.
+Reports and complete-interval profiles remain with the raw captures.
+
+The focused private/readiness Python suite now has 71 passing tests.
+The idle-edge Rust suite passed 1090 tests and the writeback suite passed
+1086 tests; each had two ignored tests and explicitly excluded the known
+pre-existing failing
+`embedded::tests::queue_trace_is_read_only_bounded_and_exclusive` fixture.
+These results must not be described as an unfiltered green Rust suite.
+No backend performance improvement has been established by these trials.
+
+### Validated private DSP external-memory routing optimization
+
+A subsequent decoder-dispatch experiment matched the original decoder over
+8291456 encoding/header/mode cases and reduced a small alternating synthetic
+decode benchmark by about 29%. Its native guest-seconds-12-19 comparison
+improved only from 130.16 to 126.97 host seconds, within the variation seen
+above. It was not promoted. Neither this decoder change, the idle-edge skip,
+nor the writeback cleanup is included in the optimized backend below.
+
+The effective change was in external-memory routing. Ordinary DDR loads and
+stores still entered the internal-peripheral router, marked every internal
+device active, and scanned megamodule configuration even when the embedding
+explicitly bypassed those peripherals. The optimized route goes directly
+through the existing memory hierarchy for external-memory accesses outside
+the megamodule configuration aperture. Local interrupt/cache/MPU/IDMA
+registers still take their existing path; standalone device routing, access
+checks, cache behavior, observation hooks, callback widths, and bus-failure
+handling are preserved.
+
+External CPU and EDMA event entry points now explicitly wake the fabric.
+Without that wake, eliminating incidental DDR wakeups could defer a raw
+interrupt until a later SYSCLK3 edge or leave an EDMA controller dormant.
+Regressions require next-cycle interrupt sampling at every divider phase
+and a wake on an external EDMA event. The optimization does not skip clocks,
+reduce the 5000-cycle step budget, or suppress interrupt sampling.
+
+Matched, sequential native controls showed a repeatable reduction over RCC
+guest seconds 12-19, reversing the run order for the second pair:
+
+| Run suffix | Backend | Host seconds |
+| --- | --- | ---: |
+| `decode-control-20261130-q` | Unchanged rebuild | 130.16 |
+| `routing-candidate-20261130-r` | Preliminary routing change | 119.08 |
+| `routing-candidate-repeat-20261130-s` | Same routing change | 121.03 |
+| `routing-control-repeat-20261130-t` | Same unchanged rebuild | 133.59 |
+
+These are again suffixes of `native-watchdog-` names. Host-time reductions
+were 8.5% and 9.4%, with approximately 348 million executed DSP cycles in
+each seven-guest-second window. Endpoints are interpolated between
+approximately ten-host-second samples; this is a measured workload result,
+not a universal performance guarantee.
+
+The final event-safe build was then validated by
+`native-watchdog-routing-covered-endurance-20261130-w`:
+
+* Explicit `observed_closed=1`; the real channel-open wait was 8004697 host
+  microseconds, below the unchanged ten-second gate limit.
+* Original display initialization and control readiness passed.
+* Final RCC counter 9832913: 300.076599 guest seconds since boot and
+  287.644440 guest seconds after readiness.
+* Required final audio/watchdog threads were present and final slog checks
+  passed. All 481 DSP samples were free of the monitored backend failure,
+  reset-after-execution, and firmware-exit conditions.
+  Task-22 trace totals contained 20846 send entries and 20846 matching returns.
+* Owner and every helper exited zero after intentional shutdown. Total host
+  time was 4905.95 seconds (81.77 minutes). This remains far from real time;
+  no validation threshold was shortened to manufacture a faster result.
+* The final build's guest-seconds-12-19 window took 117.18 host seconds.
+  Its covered startup uses an injected delay and an owned-thread affinity
+  release, unlike the normal controls, so this is supporting evidence,
+  not another identically configured reversed-order pair.
+
+The covered controller retains its five-second default fixture delay and
+now accepts `--channel-open-delay-us=1..9000000`, always below the ten-second
+gate bound. This run explicitly selected eight seconds to make closed-channel
+coverage more reliable under host scheduling variation. It began constrained
+to two host CPUs, then released only its owned threads after the closed gate
+and four successful sends; it is not an all-two-CPU endurance result.
+The exact intervention remains in `startup-affinity-release.json`.
+Earlier run `...-u` was intentionally stopped to correct event wakeups;
+`...-v` was correctly rejected because its channel was already open.
+Neither is counted as a passing endurance run.
+
+The private launcher's default is now the exact endurance-tested
+`$private/dsp-routing-event-safe.so`, SHA-256
+`d997733a04f194d9740ff356c7db37a7fc9debfa8434b4734bb027bcdc1ca565`.
+The original dirty backend checkout and primary QEMU worktree were not
+modified. Rebuildable sources remain in `$private/dsp-routing-experiment`,
+with the isolated change in `$private/dsp-routing.patch`. The backend was
+built offline with Rust 1.85.1, the existing lockfile, release optimization,
+one codegen unit, and fat LTO. Its suite passed 1089 tests, with two ignored
+local-ELF diagnostics and the same explicitly excluded pre-existing
+queue-trace fixture failure described above. The focused Python suite
+contains 74 passing tests, including strict smoke/endurance comparison and
+bounded fixture-delay coverage.
+
+After persisting that default,
+`native-watchdog-routing-default-coldstart-20261130-x` launched without a
+backend override, injected channel delay, affinity intervention, or timing
+counters. The actual QEMU command selected the tested event-safe library.
+Original display initialization and control readiness passed, followed by
+10.401672 RCC guest seconds of watchdog observation. All 34 DSP samples were
+clean, strict final watchdog checks passed, and the owner and every helper
+exited zero after intentional shutdown. This normal cold start does not add
+closed-channel coverage.
+
+Normal launches need no backend override. To reproduce the covered run:
+
+```sh
+PYTHONPATH="$PWD/tools/mh2p" \
+    "$python" "$private/run_task22_covered_endurance.py" my-routing-endurance \
+    --channel-open-delay-us=8000000
+```
+
+For an explicit rollback/control using the former default:
+
+```sh
+MH2P_DSP_BACKEND=/path/to/private-backend/libc64xemu_backend.so \
+    bash "$private/run_mlb_compat.sh" my-former-backend-control \
+    --watchdog-smoke-seconds=10
+```
+
+The comparison helper now accepts completed endurance captures as well as
+smoke runs. Endurance requires at least 300 guest seconds since boot,
+60 after readiness, and the final thread/slog captures without missing
+threads; incomplete observations and invalid hardware counters are errors.
+These results establish a tested private optimization and watchdog
+workaround, not a firmware repair, full HMI readiness, or audible playback.
+
+Those are watchdog/backend results, not the current HMI-mod-testing
+acceptance criteria. Vehicle completeness and audible playback are not
+prerequisites unless they directly block the screens being tested.
+
+### Private functional HMI checks
+
+The private launcher now has a separate, bounded original-HMI check:
+
+```sh
+bash "$private/run_mlb_compat.sh" my-hmi-baseline --hmi-mod-test
+```
+
+This mode uses one MMX vCPU and instruction-driven MMX time (icount shift
+`-1`), while leaving the RCC clock, real DSP backend, channel gate and
+firmware watchdogs enabled. The ordinary watchdog/endurance launch retains
+its previously tested host-clock MMX configuration. HMI mode does not
+pretend that an endurance or display-readiness result proves usable screens.
+
+Two host-clock functional attempts under heavy host load failed with
+`InitSystem` and `AppSystemBl` startup watchdog errors. Restoring the original
+DSI registration user-event alone did not fix that failure, so it was not
+promoted. The instruction-clock attempt
+`hmi-functional-instruction-clock-20261130-aa` passed three native RSTP
+Home/Media round trips with logical IDs `100221 -> 262 -> 100221`, at least
+780,078 changed content pixels per transition and first visible changes in
+0.76--1.75 host seconds. Initial control readiness took 333.27 host seconds;
+the complete check took 404.01 seconds. The no-override HMI-mode repeat
+`hmi-functional-default-repeat-20261130-ab` also passed all three round
+trips, with visible changes in 1.21--2.43 seconds, readiness at 197.20 seconds
+and complete checking at 294.00 seconds. Both owners and all helpers exited
+zero. Final watchdog evidence was checked, including the actual task-22
+channel hook and successful startup sends.
+
+Each run saves `functional-hmi-result.json`, original bundle information,
+per-transition PPM captures, and `home.png`/`media.png`. Startup and transition
+failures stop the owned run rather than becoming successful readiness
+reports. The result deliberately keeps `full_hmi_readiness_verified` false.
+
+For a bounded live session after the same checks, use:
+
+```sh
+bash "$private/run_mlb_compat.sh" my-hmi-session --hmi-mod-session
+```
+
+The native VNC address is printed in the private owner log. Read-only
+diagnosis, scanout and orderly shutdown use the existing serialized
+`hmi_live_control.py` client and that run's control directory. Maximum live
+lifetime is 1800 host seconds and idle timeout is 600 seconds. The
+functional checker continues monitoring watchdog logs during the live
+session. This is still a local debugging installation, not a portable
+release or an upstream contribution.
+
+Current limitation: captured Home tiles still show **Starting Car Menu** and
+**Starting Navigation**. The repeat found `InitSystem` and `AppSystemBl`
+ACTIVE, but Car, Navigation and Settings bundles only RESOLVED. The observed
+Audio domain reports `0xe` (audible/operable/fully-operable flags), so missing
+audio-domain readiness should not be assumed to explain these spinners.
+Native selection of those applications and their real startup dependencies
+remain to be checked before calling the overall HMI mod-testing task
+complete. Do not remove dependency gates or fabricate vehicle/backend
+readiness to hide the spinners.
+
+The bounded live follow-up `hmi-functional-menu-probe-20261130-ac` passed
+the same three Home/Media cycles, then exercised actual Car selection.
+`AppCar` became ACTIVE through that input, so its earlier RESOLVED state
+alone was not a fault: application startup is lazy. The rendered Car page
+still said **Starting Car Menu, please switch on ignition**. Native Home
+configuration selection reached screen 345, but that capture only showed
+**Loading data**; it is not evidence of a usable configuration editor.
+
+Read-only diagnosis then isolated an actual input gap:
+
+- The original HMI power manager reported all clamps false and
+  `HMI_STANDBY`.
+- MMX's `mh2p-rstp` peer had `clamp-state=-1` and `power-state=-1`, meaning
+  unknown/unpublished, not an actual ignition-off sample.
+- The M4 UART log had received real parsed KL15 ON from the existing
+  diagnostic CAN input. This did not reach the HMI.
+- In input-peer mode, `connect_native_uart` intentionally gives MMX the
+  standalone RSTP input/persistence peer and captures RCC UART0 to a file
+  instead of connecting those UARTs. That native RCC capture remained zero
+  bytes in this run.
+
+`native-power-input-gap.json`, `original-hmi-car-readiness.json`,
+`native-home-configuration-probe.json` and the PNG captures preserve those
+observations. The missing MMX power feed must not be mistaken for an audio
+failure or repaired by merely marking bundles ACTIVE. The existing peer
+does support explicit simulated power inputs, but this experiment did not
+set them or claim native power forwarding. The next native-only work is
+the original SubCPU/M4 UART-power path and its connection to the MMX peer.
+
+An explicitly labelled alternative for local bench work is:
+
+```sh
+bash "$private/run_mlb_compat.sh" my-powered-hmi --hmi-mod-session --hmi-bench-power
+```
+
+This opt-in profile sets the existing RSTP peer's clamp input to S+KL15 and
+its power input to ON, verifies both QOM readbacks, and saves
+`hmi-bench-power.json`. It is not native RCC power forwarding, does not
+supply vehicle coding, and is never enabled by an ordinary HMI launch.
+The `hmi-explicit-bench-power-20261130-ad` experiment verified the original
+HMI getter reporting both clamps true and `HMI_ON`; Car no longer asked
+for ignition. It still showed **Starting Car Menu**, with `NO_BRAND` and
+zero vehicle-class/generation values. Navigation and Telephone still
+showed startup indicators. The main Settings menu rendered actual choices,
+but the captured System submenu only showed **Loading settings**, and
+Devices reported that Connections could not be opened. Those pages are
+not counted as functional. Home/Media passed three native-touch round
+trips, and the owner and all helpers exited zero after orderly shutdown.
+
+### Temporary HMI Java/resource mod loop
+
+The private HMI launcher accepts an explicit overlay JAR:
+
+```sh
+bash "$private/run_mlb_compat.sh" my-hmi-mod \
+    --hmi-mod-test --hmi-java-overlay=/absolute/path/to/overlay.jar
+```
+
+Use `--hmi-mod-session` instead to retain the bounded interactive session
+after the same automatic checks. The option is rejected outside HMI test
+modes and cannot be combined with the separate CarPlay contact-class
+overlay or diagnostic class override.
+
+Supply only the replacement classes and classpath resources, using their
+original package/resource paths and a class-file version supported by the
+firmware JVM. This is a classpath overlay, not a KZB/image installer; it
+does not replace resources loaded directly from other filesystems. It also
+does not manufacture backend services or bypass their startup gates.
+
+The owner validates the ZIP entries, snapshots their hashes and the exact
+JAR bytes, and places them in a derived diagnostic boot image. Before HMI
+startup it verifies the complete guest archive, prepends its path to a
+temporary copy of the development launcher, and verifies that launcher's
+complete readback. No source JAR or original firmware image is patched by
+this overlay operation. Class-load tracing is enabled for inspection.
+`hmi-java-overlay.json` records those steps and deliberately leaves
+`mod_behavior_verified` false: installation and Home/Media success do not
+prove that a particular mod works.
+
+The repeatable sequence is:
+
+1. Run `--hmi-mod-test` without an overlay and keep its Home/Media captures.
+2. Run with the overlay and review installation evidence, native-input
+   results, and captures. The same three Home/Media cycles and watchdog
+   checks must still pass.
+3. Use a live session to exercise the mod's actual affected screen/behavior.
+   Record that separately; do not treat a spinner or class-load line as
+   functional validation.
+4. Start a new run without `--hmi-java-overlay` to restore the original
+   classpath. The mod is not installed into the persistent firmware.
+
+The local loader smoke `hmi-java-overlay-smoke-20261130-ae` used one original
+class with only its SourceFile debug label changed; no method or vehicle
+coding was changed. Exact boot-resource, guest-JAR and guest-launcher
+readbacks passed, and the original JVM reported loading that target class.
+All three Home/Media cycles passed with at least 779,148 changed content
+pixels and visible responses in 1.39--2.22 host seconds. Startup took
+192.97 seconds and the full check 324.99 seconds. This is a loader smoke,
+not proof of a visual or behavioral mod.
+
+The subsequent no-overlay restore `hmi-java-overlay-restore-20261130-af`
+verified in the actual guest that the overlay JAR was absent and the
+launcher had no overlay classpath entry. Its three native round trips
+also passed, with at least 779,128 changed content pixels and visible
+responses in 1.24--2.23 seconds. Startup took 196.73 seconds and checking
+288.72 seconds. Both runs passed the selected final watchdog/task-22
+checks; all owners and helpers exited zero and were confirmed stopped.
+The restore directory contains `hmi-overlay-roundtrip-result.json` with
+the combined evidence. The focused private regression suite now has 84
+passing tests, including malformed overlays, exact binary readback,
+explicit power provenance and the final interactive watchdog check.
+Actual mod-specific visual/behavior acceptance and the remaining backend
+loading screens are still outstanding.
+
+The powered live follow-up `hmi-settings-native-wait-20261130-ag` inspected
+the settled sidebar instead of reusing coordinates after automatic
+scrolling. Original Sound pages do render: Balance/fader is screen
+1000072 and Bass/treble is 1000073. This corrects the earlier Sound probe
+that had actually selected Devices. Rendering is not working adjustment:
+the attempted balance change remained zero, with the original
+`DSISoundHandler` reporting **No active entertainment connection found**
+and a balance callback reporting a null-reference exception. No audio
+connection or playback was fabricated to hide that failure.
+
+The same run selected System settings and polled actual screen state for
+60 host seconds. It remained on loading screen 17079; `AppSettings`,
+`AppSettingsBl` and `AppENIBl` were still RESOLVED. Original startup logs
+also show repeated Phone-domain `0xc00` request timeouts, while diagnosis
+reports states `0xc1000` and later `0x4c1000`, neither containing the
+requested bits. That is a concrete backend-startup failure, but has not
+yet been proven to cause the Settings stall. Original startup dependencies
+were not reordered or bypassed. `native-menu-readiness-result.json` and
+the per-screen captures preserve these distinctions.
+
+### Explicit Settings startup priority for local HMI work
+
+The next original dispatcher dump (`getvalue,821,getStartup`) established
+that the startup worker was executing a background `StartDomain(5, 0xc00)`
+job. `AppSettingsBl` and `CheckDependenciesJob(Settings)` were still queued
+behind that and other background domain requests. This is stronger evidence
+than inferring startup state from a spinner.
+
+In the live `hmi-startup-queue-probe-20261130-ah` experiment, an explicit
+request to the original `cmdStartApp("Settings")` API made the original
+Settings bundles ACTIVE. Native touch then reached the actual System menu
+(1100087) and Date/Time page (1100091), replacing the previous loading
+screen. Some choices remained disabled due to missing backend data; this
+did not establish working date/time or unit changes.
+
+That API uses the original `enqueueStartFull` dependency scheduler and its
+delayed queue. It is not direct bundle activation or fake backend readiness.
+The private harness exposes this only as an explicit bench option:
+
+```sh
+bash "$private/run_mlb_compat.sh" my-settings-hmi --hmi-mod-test \
+    --hmi-bench-power --hmi-prioritize-settings
+```
+
+The ordinary HMI profile is unchanged. With this option the control client
+permits exactly the original Settings-start command, not arbitrary
+diagnostic mutations. The observer retains all three Home/Media cycles,
+captures original startup queues before/after the request, checks both
+Settings bundles, navigates through System and Date/Time using native
+touch, requires screen IDs plus at least 100,000 changed content pixels
+per submenu, and returns to Home/Media before final watchdog checking.
+`hmi-prioritized-settings.json` records that the action was an explicit
+bench request and keeps `settings_adjustments_verified` false.
+
+Cold acceptance `hmi-prioritized-settings-20261130-ak` passed all three
+Home/Media cycles, both exact Settings screen IDs, and the complete native
+return through System, Home and FM. System and Date/Time changed 121,651
+and 376,583 content pixels respectively. Startup took 192.59 host seconds;
+the complete observer check took 363.93 seconds. Final watchdog/task-22
+checks passed, every owner/helper exited zero, and all were confirmed
+stopped. The focused private regression suite has 97 passing tests.
+
+The preceding `ai` wiring attempt was stopped, and `aj` was correctly
+rejected even though its Settings pages rendered: its fixed sidebar Media
+tap selected the wrong entry after the sidebar scrolled. Return navigation
+now uses the visible FM tile on Home instead. Neither failed attempt is
+counted as acceptance.
+
+The combined `hmi-overlay-settings-20261130-al` cold run also passed with
+the temporary Java debug-label smoke overlay enabled: exact boot-resource,
+guest-JAR and launcher readbacks, all three Home/Media cycles, both
+Settings pages and the full native return. Its System and Date/Time
+changes were 121,653 and 376,544 pixels. Startup took 191.59 host seconds;
+checking took 400.45 seconds. Final watchdog/task-22 checks passed and all
+owners/helpers exited zero and were confirmed stopped. This verifies
+compatibility of the overlay workflow and explicit Settings startup
+request, not the behavior of a user-selected visual mod.
+
+This makes those original menus available for local rendering/navigation
+work; it does not repair native background startup. Date/Time controls
+remain disabled, audio adjustment still lacks an entertainment connection,
+and Car/Navigation/Phone readiness and actual mod-specific behavior are
+not established.
+
+### Observable Java-mod smoke and rollback
+
+The private `prepare_hmi_clock_smoke.py` builds a deliberately small,
+observable presentation-only fixture. It accepts only the fingerprinted
+original `ClockPresenter` and changes one byte: the clock model's visible
+status becomes hidden. It does not change system time, power inputs,
+vehicle coding, dependency gates or watchdog behavior. No firmware source
+archive is edited. This is a local test fixture, not a feature patch or a
+clock repair.
+
+```sh
+"$python" "$private/prepare_hmi_clock_smoke.py" "$original_hmi_jar" \
+    "$private/my-clock-smoke.jar"
+bash "$private/run_mlb_compat.sh" my-clock-mod --hmi-mod-test \
+    --hmi-bench-power --hmi-prioritize-settings \
+    --hmi-java-overlay="$private/my-clock-smoke.jar"
+bash "$private/run_mlb_compat.sh" my-clock-restore --hmi-mod-test \
+    --hmi-bench-power --hmi-prioritize-settings
+PYTHONPATH="$private:$scratch/tools/mh2p" "$python" \
+    "$private/check_hmi_clock_smoke.py" \
+    "$data/my-original-baseline" "$data/my-clock-mod" "$data/my-clock-restore" \
+    "$original_hmi_jar"
+```
+
+Use the harness's existing QEMU-enabled virtualenv interpreter as
+`$python`, unique output names and a no-overlay baseline made with the same
+bench-power and Settings-priority options. The checker requires completed,
+closed owners, final watchdog/task-22 evidence, all three native Home/Media
+cycles and successful Settings navigation in every run. It validates the
+exact installed one-byte class patch and checks Home, System, Date/Time
+and returned Media captures: the clock region must contain at least 100
+bright glyph pixels before and after the mod, and exactly zero with the
+hide-clock overlay. System and Date/Time content must each contain at
+least 5,000 foreground pixels in the menu region and be byte-identical
+across original, modified and restored captures. Blank transition frames
+or unrelated menu changes cannot pass. It writes
+`hmi-clock-visual-roundtrip.json` only after all checks pass. The generic
+installation manifest still leaves `mod_behavior_verified` false;
+target-specific acceptance lives in this separate report.
+
+The preceding `hmi-clock-visual-20261201-am` experiment changed the clock
+metric kind instead. Although its original navigation/watchdog checks
+passed, the displayed clock did not visibly change, so it is not counted
+as visual-mod acceptance. This distinction is why installation and
+class-load logs are not substitutes for target-screen checking.
+
+The actual visual round trip passed using the no-overlay `ak` baseline,
+`hmi-clock-hidden-20261201-an`, and the no-overlay
+`hmi-clock-rollback-20261201-ao`. Clock-region bright-pixel counts were
+465 / 0 / 465 on Home and 380 / 0 / 380 on System, Date/Time and returned
+Media. Both Settings menu regions were byte-identical across all three
+runs, with 27,992 System and 8,044 Date/Time foreground pixels. The
+apparent blank menu in one full-size image-viewer display was ruled out
+by an explicit crop and exact PNG/PPM pixel equality; the saved menu is
+fully rendered.
+
+The modified cold run started in 191.26 host seconds and completed its
+observer check in 406.98 seconds; rollback started in 193.40 seconds and
+completed checking in 368.76 seconds. Both passed all three native
+Home/Media cycles, Settings navigation and final watchdog/task-22 checks;
+all owners/helpers exited zero and were confirmed stopped. Actual guest
+rollback readback also confirmed the overlay archive absent, no overlay
+classpath entry and the original launcher assignment present.
+
+The rollback directory contains `hmi-clock-visual-roundtrip.json` and
+`hmi-clock-rollback-guest.json`. The focused private regression suite has
+105 passing tests, including wrong firmware, exact one-byte mutation,
+visibility thresholds, blank-menu rejection and changed-content rejection.
+This establishes a working local Java-presentation mod/rollback test
+workflow on the reachable original screens. It does not establish
+complete vehicle-service readiness, working disabled Settings controls,
+audio adjustments, or arbitrary KZB/filesystem-asset mod support.
+
+### Native connectivity diagnosis
+
+The private controller now preserves explicitly requested native tracing
+after applying lean defaults and forwards the targeted telephone/startup
+trace options. Trace verification compares the actual guest configuration
+against the exact installed profile, rather than a fixed profile filename.
+Targeted startup tracing omits unrelated broad directory/communication
+channels. The harness also copies missing original production JSON files
+after their filesystem becomes available, preserving already installed
+trace settings; copying only during early tracing left connectivity using
+defaults because its production configuration was not yet mounted.
+
+```sh
+bash "$private/run_mlb_compat.sh" my-connectivity-diagnosis \
+    --hmi-mod-session --hmi-bench-power \
+    --native-tracing --telephone-debug-tracing --startup-debug-tracing
+```
+
+In `hmi-domain-traced-20261201-au`, the original launcher loaded its actual
+5000 ms health interval, five retries and original application map. Its
+connection-manager initialization waited for `/tmp/uap0`, then failed after
+60 guest seconds; srelay subsequently initialized successfully. The next
+job, btstack, required `/dev/serbt1`, also absent. The original boot scripts
+create the former only after their Broadcom Wi-Fi interface becomes ready;
+the latter normally links to the original Bluetooth UART resource manager
+after Broadcom patchram loading. Neither endpoint was fabricated.
+
+That diagnostic run passed its original Home/Media baseline and all owned
+processes exited zero, but did not make Phone ready. Run `as` exposed the
+missing configuration and is not correct-configuration acceptance. Run
+`ar` failed trace-readback verification, and `at` was rejected after the
+native DSP reported a null external-memory read. Neither is counted as a
+successful cold boot.
+
+The new explicitly opt-in `--hmi-bluez-controller` experiment connects the
+original Tegra Bluetooth UART driver to the existing, fingerprint-checked
+BlueZ virtual HCI controller. It requires an HMI mod-testing mode, checks a
+real HCI command response before launching the guests, and creates the UART
+alias only after the actual guest character device exists. The controller
+is owned and stopped with the run. This is a different controller profile,
+not execution of the original Broadcom firmware or emulation of its patchram
+loader. It does not create Wi-Fi readiness markers, change domain masks,
+force bundles, or disable watchdogs. Phone startup and pairing are not
+accepted merely because that profile is selected; they require separate
+native evidence. The focused private regression suite currently has 115
+passing tests, including the controller identity, HCI response and UART
+endpoint guards.
+
+The first BlueZ run, `hmi-domain-bluez-20261201-av`, was rejected before
+HMI startup because the existing generic socket option had already invoked
+the original Bluetooth boot function, creating its UART and alias before
+the distinct BlueZ profile attempted to start them. All owned processes
+were stopped. The explicit BlueZ profile now selects its own UART-only
+startup instead of also invoking the original Broadcom patchram path;
+the generic socket option retains its existing behavior. The boot
+function's final zero status and symlink alone are not evidence that
+Broadcom firmware was loaded.
+
+The corrected `hmi-domain-bluez-20261201-aw` run started the real UART
+character device and passed three original Home/Media cycles. After the
+unchanged connection-manager timeout, the original launcher successfully
+initialized and ran btstack, telephone and bluetooth. Native btstack logs
+show actual HCI commands and command-complete events over that UART. Phone
+domain diagnostics advanced from `0xc1000` to `0x6f1c0e`, which includes
+the requested `0xc00` and has no failure bit. The private
+`phone_startup_evidence` checker requires both original job successes,
+actual HCI traffic and the original domain's final state; it rejects the
+previous missing-bit state or a subsequent failure state.
+
+This removes the observed Phone backend startup blocker for this explicit
+standard-controller profile, not for the original Broadcom hardware path.
+`bluez-native-phone-startup.json` records that narrow result. Bluetooth
+pairing and the Phone UI remain unverified. In particular, extended native
+startup exposed a separate real display failure: subsequent captures of
+display 0 were entirely black, and native touch changed the logical screen
+without producing visible pixels. The pixel acceptance correctly failed.
+QEMU reported display translation faults for scanout address `0x80400000`;
+read-only page-table inspection found its PDE absent at `0xff001804`
+under the guest-programmed ASID-0 root `0xe00ff001`. Both the original HMI
+power readback (`HMI_ON`, S and KL15 true) and watchdog/task-22 checks still
+passed, so power state or watchdog survival is not a substitute for fixing
+that display fault. No mapping or framebuffer was fabricated.
+
+All guests, observers and the owned BlueZ controller then exited zero;
+the controller removed its socket. This is native Phone-startup progress,
+not full-HMI or post-startup rendering acceptance.
+
+The subsequent `hmi-domain-bluez-20261201-az` diagnostic isolated why that
+mapping disappeared. Read-only host observations saw the actual PDE change
+from `0xf00ff004` to zero. At guest time 1:40 the original `devg-nvrm`
+resource manager logged `nvhost: wait mmu fifo space too many retries`,
+then faulted in `libnvhost.so`; its GPU topology read at `0x22700` was
+unsupported. The resource manager died before the scanout pages were
+reclaimed. Restoring a PDE would therefore conceal the dead graphics service,
+not repair its lifetime. All owned helpers in this diagnostic exited zero.
+
+The opt-in `gk20a.experimental-engine-init` subset now exposes an empty MMU
+PRI FIFO with available space while the memory engine is released, rather
+than exposing space only in the broad permissive diagnostic mode. It accepts
+the documented invalidate-PDB apertures and full-address-space invalidate
+requests synchronously: this model has no cached GPU translations or
+in-flight GPU memory work. Unsupported command fields still produce logged
+bus errors. Memory-engine, CAR, powergate and machine resets clear the
+invalidation registers. The first cold check,
+`hmi-domain-bluez-20261201-ba`, rejected an incomplete version: the original
+driver writes back FIFO status while changing the page-size bit, and treating
+these read-only bits as invalid caused a new bus fault at guest 1:40.
+`FB_MMU_CTRL` now ignores writes to the documented read-only FIFO fields,
+preserving their computed status and accepting the original read-modify-write.
+Unknown fields remain errors. Six focused GPU qtests pass, including the new
+invalidation, field-validation, read-modify-write and reset checks. This is
+not a GPU rendering or job-completion implementation; original post-startup
+pixels and graphics service survival still require a cold-run acceptance
+check beyond the original crash time, not just Phone's earlier startup.
+
+The next `hmi-domain-bluez-20261201-bb` run passed the initial three
+Home/Media cycles but was also rejected: initialization advanced past the
+MMU-control write and faulted at the unsupported topology register. Static
+inspection of the original faulting routine identifies a bounded 64-word
+`PTOP_DEVICE_INFO` enumeration, not a timeout diagnostic. The same opt-in
+engine-init subset now provides the documented read-only GR/CE2 topology
+on runlist 0/PBDMA 0, with interrupt/reset enums matching their MC bits;
+unused table entries are invalid. No execution commands or completions
+are synthesized. A seventh focused qtest checks all entries, write
+rejection and reset stability. The original guest's diagnostic connection
+also stalled during this run; that observation is not graphics acceptance.
+
+`hmi-domain-bluez-20261201-bc` advanced through topology discovery, then
+faulted on the original BAR1 coherence read at offset `0x1000`. The existing
+BAR1 page walker had been reachable only under the broad permissive switch.
+The engine-init profile now permits real, mapped linear BAR1 CPU accesses
+while the memory engine is released, without enabling permissive fallback.
+Walks read the current guest instance block, PDE and PTE each time, honor
+4 KiB/64 KiB/128 KiB page sizes and read/write permissions, reject unsupported
+surface kinds, and report page-table transaction errors instead of treating
+failed reads as zero-valued entries. Data accesses use explicit little-endian
+loads/stores and stop while the GPU is reset or clamped. An eighth qtest
+verifies actual RAM read/write coherence, PTE replacement plus invalidation,
+permissions, invalid mappings and memory-engine/reset gating. A ninth qtest
+routes the instance block, GPU page tables and data through the real Tegra
+SMMU path, including rewritten mappings and denied accesses.
+
+`hmi-domain-bluez-20261201-bd` advanced through the original BAR1 coherence
+sequence and reached the next missing configuration register,
+`FIFO_BAR1_BASE` (`0x2254`). This run was rejected when that write faulted,
+not counted as a display fix. The engine-init subset now stores its documented
+28-bit USERD page pointer and valid bit, with existing FIFO reset/gating and
+reserved-field validation; it does not execute USERD work. All nine focused
+GPU tests pass. Native GPU command execution and extended HMI acceptance
+remain separate requirements.
+
+`hmi-domain-bluez-20261201-be` then reached MC interrupt configuration and
+faulted at `MC_INTR_MASK_1` (`0x644`): those common controller registers
+were incorrectly gated by the optional PMU-firmware protocol experiment.
+The engine-init subset now exposes both MC interrupt masks/enables and
+actual pending status independently, while leaving PMU firmware emulation
+disabled. A tenth GPU qtest checks enable validation, both masks, reset
+semantics and the absence of invented interrupts. All rejected cold runs
+above were shut down with their owned controller/helpers exiting zero.
+
+Private iteration now also probes a real read/write open of the original
+`/dev/nvhost-gpu` once guest control becomes available. This can expose
+initialization faults before Phone's unrelated startup timeout, rather
+than waiting a fixed interval. It does not force any domain, complete any
+GPU job or replace the original resource manager. This hardware probe is
+not the final acceptance gate: the original graphics process must still
+survive beyond the old crash time with visible, reversible native HMI
+navigation and enabled watchdogs.
+
+The early original-driver probe in `hmi-domain-bluez-20261201-bf` exposed
+an unsupported SLCG write (`0x4041f4 = 0x03fffffe`) at guest 56 seconds.
+The original resource manager died and the real device open failed. This
+was a rejected diagnostic run; its baseline observer and run controller
+exited nonzero, although all owned guest/controller helpers shut down.
+
+The four original GR/performance clock- and power-gating configuration
+tables were compared numerically against the
+[public GK20A gating register list](https://raw.githubusercontent.com/kfractal/nvgpu/master/gk20a/gk20a_gating_reglist.c):
+all 246 rows match, representing 245 distinct addresses. Engine-init
+now retains configuration at these addresses. Supported bits are
+the union of the production/disable profile values, not a claim to model
+every silicon field. Other bits, sub-word accesses and unlisted registers
+remain rejected. These controls do not generate automatic power gating,
+interrupts, firmware responses or GPU execution/completion. Configuration
+survives individual MC engine-enable changes and clears on full GPU,
+CAR and power-gate resets. An eleventh GPU qtest checks representatives
+of all four profiles, independent register retention, opt-in isolation,
+bad bits/access widths and each full-reset path. All eleven focused GPU
+qtests pass; real original-driver initialization and visual HMI acceptance
+remain required separately.
+
+`hmi-domain-bluez-20261201-bg` advanced beyond the previous SLCG fault,
+then faulted reading THERM engine clock control (`0x20200`). The full
+original helper configures GR and CE2 clock/power policy and clears the
+FECS/HUBMMU idle filters. The corresponding four documented THERM
+registers (`0x20200`, `0x20204`, `0x20288`, `0x2028c`) now retain their
+supported fields with the same full-reset behavior; unlisted engine
+indices remain rejected. The clock-configuration qtest also covers all
+four registers.
+
+`hmi-domain-bluez-20261201-bh` advanced through this helper and faulted
+writing `GR_GPFIFO_CTL` (`0x400500 = 0x10001`), which configures GR FIFO
+access and semaphore access, not interrupt enable. Engine-init now
+retains these two control bits and the separate `GR_INTR_EN` register
+(`0x40013c`). `GR_INTR` acknowledges/readbacks the actual empty pending
+state; neither enabling access nor clearing interrupts executes work.
+These GR controls require PGRAPH reset release and clear on PGRAPH,
+CAR, power-gate and machine resets. A twelfth GPU qtest checks these
+paths, rejected reserved bits and sub-word writes, opt-in isolation,
+and absence of invented GR/MC interrupts. All twelve GPU qtests pass.
+
+Both `bg` and `bh` were rejected at the real early GPU-open gate around
+guest 56 seconds. Their now-obsolete baseline observers were explicitly
+terminated, so the observers/run controllers exited nonzero; the owned
+guest, BlueZ, DSP, subcpu and CAN helpers shut down normally. Neither
+run is extended HMI/display acceptance.
+
+`hmi-domain-bluez-20261201-bi` advanced through the GR access/interrupt
+controls, then faulted at the next actual initialization command:
+`GR_SCC_INIT` (`0x40802c = 1`, SCC RAM initialization). This is not an
+ordinary retained configuration register and is deliberately still
+rejected. The original resource manager died at guest 56 seconds and the
+real GPU open failed. Stopping the obsolete baseline observer caused the
+paired controller to terminate the owned guests/helpers; the controller
+exited nonzero, not as successful acceptance. Its interrupted diagnostic
+transaction is retained as evidence and the closed run must not be reused.
+No live graphics-survival or full HMI acceptance is claimed.
+
+A separate private CPU-only bench experiment is selected explicitly with
+`MH2P_CPU_ONLY_GPU_BENCH=1` alongside the existing live HMI bench profile.
+It adds a small QNX namespace guard, not a patch to an original firmware
+binary. After original NVRM startup, the guard attaches before the original
+`/dev/nvhost-gpu` endpoint and rejects opens with `ENODEV`; startup waits for
+its actual namespace-attachment readiness. Other display/memory endpoints,
+original service dependencies and watchdogs are unchanged. This rejects an
+unsupported capability rather than acknowledging GPU work or inventing
+initialization, readiness or completion. It is not full GPU emulation and
+cannot count as a successful native GPU-open test.
+
+The private early-open probe has a separate explicit CPU-only policy:
+it requires a real failed open, the guest's `ENODEV` error, a logged
+guard rejection and the original NVRM process still alive. Unexpected
+successful opens, other errors, absent guards and dead original processes
+all fail; eight probe regression tests cover these distinctions. Cold
+visual testing beyond the old crash time is still required before treating
+this workaround as usable for HMI-mod testing.
+
+The first guarded cold run, `hmi-domain-bluez-20261201-bj`, verified the
+real `ENODEV` rejection at guest 56 seconds with original NVRM still alive,
+and passed all three original visible Home/Media touch cycles. The startup
+resource addition uses the existing ImageFS builder, including necessary
+XIP physical-address relocation, rather than modifying original driver
+logic. Extended survival and navigation after Phone startup are tested
+separately; the initial cycles alone do not establish that result.
+
+The extended `bj` observation initially hit its host-time bound at guest
+113 seconds with original NVRM still alive. It was resumed on the same
+running guest, not rebooted: at guest 139 seconds it verified 1,950,297
+nonzero framebuffer bytes, 772,260 changed pixels, and visible native
+Phone-attempt-to-Home-to-Media navigation beyond the former graphics
+crash. Final health at guest 199 seconds still showed original NVRM and
+the guard alive, with three real rejected GPU opens. Enabled watchdog and
+task22 checks passed, and the owner, baseline observer, BlueZ, DSP,
+subcpu and both CAN helpers all exited zero on orderly shutdown.
+
+Original startup also advanced naturally to `StartupFinished` at guest
+141.620 seconds. Both original Settings bundles became ACTIVE without
+the priority-start profile or a manual startup request. Real touch checks
+rendered System and Date/Time with 225,819 and 358,708 changed pixels,
+then returned visibly to Home/Media. This accepts the CPU-only workaround
+for the tested original HMI presentation/navigation surfaces, not native
+GPU execution or full vehicle functionality. Phone still renders the
+real "Telephone was not installed" page and its AppPhone bundle remains
+RESOLVED; Phone UI/pairing and Settings backend adjustments are not
+accepted.
+
+The private convenience launcher selects this explicit bench profile:
+
+```sh
+bash "$PRIVATE/run_hmi_cpu_only_bench.sh" UNIQUE_RUN_NAME
+```
+
+Here `PRIVATE` is the local session helper directory. Existing options,
+including `--hmi-java-overlay=/absolute/path/to/overlay.jar`, are forwarded
+without changing the original Java-overlay workflow. Future functional
+results explicitly include the CPU-only profile's limitation/provenance
+record. Twelve GPU qtests and 126 focused Python tests pass.
+
+The original Phone startup gate is separate from the telephone backend's
+domain state. `SystemServicesActivator` initializes disabled components
+from `AppConfig`: Phone requires either available Bluetooth + Bluetooth
+phone + Bluetooth activation policy 1, or an enabled/activated NAD.
+Marking the component absent here explains why its bundle is never queued
+and why the genuine "Telephone was not installed" page can coexist with
+a started telephone backend.
+
+The private, opt-in `MH2P_PHONE_BENCH_CODING=1` experiment requires the
+CPU-only bench. After persistence startup and before original HMI startup,
+it uses the original persistence reader/writer, preserving all unrelated
+coding bytes. Diagnostic namespace 24354/key 1536 holds the 25-byte coding
+record (Bluetooth availability/phone are byte 16 bits 0/2). An absent coding
+record is deliberately kept absent: original `CodingImpl` defaults both
+capabilities to true in that case, so inventing replacement vehicle coding
+is unnecessary. Key 2867 holds the one-byte Bluetooth activation policy;
+its original mapping feeds byte 6 of namespace 28442848/key 100.
+
+The helper records preimages, supplies policy 1 as explicitly synthetic
+bench configuration, and requires exact original raw readback plus the
+original 90-byte composite's activation byte. Unexpected read/write
+errors, sizes and composite mismatches fail rather than falling back.
+This provisions configuration, not backend readiness, bundle states,
+FECs or a paired telephone. It neither patches `AppConfig` nor bypasses
+its original component/dependency scheduler. Every functional result
+includes the synthetic fixture provenance and keeps Phone UI acceptance
+false until separately tested.
+
+Runs `bk` and `bl` were rejected before Java startup: the first exposed an
+incorrectly early provisioning hook (before persistence startup), and the
+second proved that original car coding was absent rather than zero-filled.
+Their failure records are retained; neither is successful HMI acceptance.
+The corrected `bm` run preserves the absent coding and has verified
+policy 1 through the original raw and composite persistence interfaces.
+The original AppPhone bundle and Phone guide component then started
+naturally at guest 97 seconds. The actual screen changed from "Telephone
+was not installed" (254) to "Starting Telephone" (253), but never reached
+a usable Phone page during this observation. This is progress in original
+startup, not Phone UI acceptance. At guest 115 seconds original NVRM was
+alive with 1,949,655 nonzero framebuffer bytes and 784,782 changed pixels;
+native Phone-attempt/Home/Media navigation remained reversible.
+Original Settings again became ACTIVE naturally, and its real
+System/Date-Time pages passed. Final health at guest 259 seconds retained
+original NVRM and all watchdogs. Owner and all six managed helpers exited
+zero on requested shutdown.
+
+The read-only diagnosis allowlist additionally permits bounded
+`getmodelvalue,APP_ID,MODEL_ID` requests. This exposes existing original
+model inspection without enabling model setters or component-state
+overrides, allowing the remaining Phone presentation gate to be traced
+instead of assuming that an ACTIVE business bundle means a usable UI.
+The exact wire name is verified from the original TCP implementation;
+`getmodel` is not a supported alias and is rejected by the allowlist.
+Existing hyphenated read-only state-machine getter names, such as
+`getvalue,103,SM-0_statistics`, are also supported. The TCP client's
+`model(app_id, model_id)` method preserves the original status/value
+instead of substituting a ready value.
+
+The same-guest `bo` trace verified the remaining Phone presentation guard
+in original `SystemSMM`: both System choice 367 (`STATE_PHONE_CHOICE`) and
+509 (`STATE_CONNECTIVITY_CHOICE`) must equal 1. The actual original
+values were 1/status 1 and 0/status 0 respectively. Connectivity's
+original component requires Phone-domain mask `0xE00`; the current native
+backend reaches `0x6f1c0e` and still lacks bit `0x200`, owned by the
+connection-manager module. Its Wi-Fi startup prerequisite `/tmp/uap0`
+is not provided by the current emulated hardware. Phone therefore remains
+on genuine `TEL_WAIT`/screen 253 even though AppPhone and its guide are
+started. This is not a missing Java activation request, a graphics crash,
+or proof that a telephone is usable. Neither the Wi-Fi readiness marker
+nor the required mask is fabricated/relaxed.
+
+The initial `bn` model probe interrupted its still-running Home/Media
+baseline after the unsupported `getmodel` request timed out; its unresolved
+transaction is retained and the stopped run is not acceptance. In `bo`,
+model tracing was sequenced after the baseline. Inspection of the
+original TCP archive identified the correct `getmodelvalue` wire name.
+The unsupported request had stopped only the owned diagnostic client;
+that helper was restarted, while the original HMI and guest remained
+running. Correct model reads then succeeded on that same guest.
+At guest 224 seconds original NVRM was still alive, the real Settings
+System/Date-Time/return checks passed again, and final watchdog checks
+passed. Requested shutdown stopped owner and all managed helpers with
+exit zero. All 153 related Python tests pass. The scoped bench remains
+usable for the verified presentation-mod surfaces; native Wi-Fi-backed
+Connectivity and a usable Phone page remain unverified/unimplemented.
+
+The subsequent `hmi-settings-controls-20261201-bp` run was rejected before
+its input baseline: an asynchronous original process-monitor notice
+arrived between the console reply marker and the separate `cat` of a
+valid `getbundles` response. This was a diagnostic transport failure,
+not evidence of an HMI failure or a successful Settings test.
+`persistent_diagnosis_command()` now reads the response before emitting
+the marker and value together in one `printf`. Failed reads still fail
+explicitly; reply validation and the original request timeout remain
+unchanged. Regression tests cover the observed notice timing, failed
+reads, shell quoting, and invalid multiline requests. All 155 related
+Python tests pass.
+
+The corrected `hmi-settings-controls-20261201-bq` bench passed the three
+original Home/Media cycles and the existing explicit, dependency-preserving
+Settings startup/page check. Its baseline completed in 406 host seconds;
+subsequent controls were tested on that same guest, without another cold
+boot. The private `check_settings_language.py DIRECTORY` checker now
+verifies a real, reversible Settings adjustment, starting on the original
+System page in English (UK), with the Language dialog closed:
+
+- Native RSTP input selects German in the original Language dialog.
+- Original LanguageManager diagnosis (`getvalue,818,getHmiLanguage`)
+  confirms `de_DE`, and the original persistence reader confirms the
+  22-byte namespace 1101/key 10 record changed accordingly.
+- The original transition completes and its progress popup disappears.
+  Original popup lists may contain `[-1]`, which means no active popup;
+  that sentinel is not a permanent progress dialog.
+- Captured German text differs from the initial English content by
+  70,997 pixels. Native input then selects English (UK) again.
+- Original manager state returns to `en_GB`, all 22 persisted bytes
+  exactly match their preimage, and the restored visible English content
+  differs from the German frame by 70,997 pixels.
+
+The checker attempts native rollback even when the changed-state visual
+check fails, retains explicit failure evidence, and never writes backend
+language values itself. It is an intentionally narrow 1920x720,
+English/German coordinate profile, not a generic language automation API.
+It preserves the original language manager's own 15-second transition
+watchdog; this test does not establish navigation/TTS acknowledgments,
+speech support, or audio output. Disabled Units and Date/Time format
+controls remain disabled.
+
+After rollback, native Home/Media navigation passed again, original
+`devg-nvrm` remained alive, both unsupported GPU opens had returned real
+`ENODEV`, and final enabled-watchdog checks passed. All 164 related Python
+tests pass, including the new language parser, popup-sentinel, visual
+failure/rollback, persistence mismatch, and final-watchdog failure cases.
+Detailed scoped results and screenshots are retained under the run's
+`settings-language-roundtrip/` directory. Full HMI readiness remains false;
+the separate native Wi-Fi/Connectivity blocker is unchanged.
+
+### Single-command private HMI-mod regression workflow
+
+The private `run_hmi_mod_workflow.py` combines the proven checks instead
+of requiring manual coordination of live owners, native inputs, and
+cold rollback runs:
+
+```sh
+data=/path/to/private-data
+scratch="$PWD"
+private=/path/to/private-tools
+python=/path/to/venv/bin/python3
+original_hmi_jar="$data/mh2p-lsd.jar"
+PYTHONPATH="$private:$scratch/tools/mh2p" "$python" \
+    "$private/run_hmi_mod_workflow.py" my-unique-hmi-test "$original_hmi_jar"
+```
+
+This is a local experiment using the existing firmware, bench dependencies,
+and private helpers; it does not install tooling or modify the original
+firmware archive. It builds the fingerprint-checked one-byte hide-clock
+overlay, then runs three cold benches serially: original, modified, and
+restored. Every bench retains original enabled-watchdog monitoring and
+must pass three real Home/Media touch cycles, original Settings page
+checks, and the original Phone UI regression. The workflow enables the
+explicit original Wi-Fi startup and disposable Phone database profile
+for all three runs. Phone acceptance checks original Phone,
+Connectivity, AddressBook and disabled-Messaging model values before
+and after three Phone/Home cycles, search/back and return to Media.
+It requires the original Explorer process to remain running without
+a restart, retains exact screen/pixel evidence, and verifies original
+NVRM/JVM liveness after the Phone sequence. It never uses the failing
+Bluetooth backend getter as a proxy for UI operation.
+
+The known first-use language screen is cancelled through its native
+Cancel button, only after checking its exact screen/state identifiers.
+Active language must remain unchanged, and an unknown screen, repeated
+wizard, unavailable provider or failed visual transition fails the
+regression instead of receiving further blind input.
+
+The restored bench additionally performs the original
+English/German/English Settings control round trip, with active-language,
+full persistence-preimage, popup-completion, and visual checks, then
+returns to Home/Media through native input.
+
+The existing Settings sidebar/System entry sequence is shared between
+the page check and the workflow, rather than maintaining a second set
+of navigation logic. Extra diagnostics are not issued until the original
+baseline has completed. Boot readiness is polled against milestones with
+a 900-host-second failure bound for the combined checks, not a fixed boot
+sleep. Native Settings diagnosis uses the same bounded 60-second
+transaction allowance as Phone, since an expired transaction cannot be
+safely retried while the original request is unresolved. Only the
+workflow-owned controller is terminated on failure; it unwinds its owned
+guests/helpers. A controller that cannot stop is reported explicitly and
+no subsequent bench is launched.
+
+Each successful bench must close by requested shutdown and exit zero,
+with its owner gone, before the next starts. The final clock comparison
+checks all three closed runs, exact overlay installation, visible clock
+removal/restoration on Home, System, Date/Time, Media, Phone selector and
+Phone search surfaces, and byte-identical visible Settings
+content. A failure at any stage stops the sequence and cannot produce
+`workflow_verified: true`.
+
+The command refuses unsafe prefixes and existing output, persistence-store,
+or console-tee paths. Evidence is retained in
+`$data/PREFIX-{original,modified,restored}` and the aggregate
+`$data/PREFIX-workflow/result.json`; the latter starts false and is
+updated after each stage. The workflow report deliberately keeps
+`full_hmi_readiness_verified: false`, even when all scoped tests pass.
+The CPU-only GPU guard, explicit bench power, and opt-in Bluetooth-phone
+provisioning remain recorded limitations. This smoke fixture establishes
+the mod-testing pipeline, not the correctness of arbitrary user mods or
+unsupported GPU, Wi-Fi, speech, audio, Car, or Navigation functionality.
+
+If a bench stage fails after earlier stages have completed, rerun the
+same command with `--resume`. This is not a readiness bypass: it requires
+the same original archive and exact fingerprinted fixture, verifies
+previous owners are gone, and rechecks every completed stage's final
+watchdog evidence, native navigation results, and requested shutdown.
+It preserves the failed directory and its error in `failed_attempts`,
+allocates a new `-retry-N` directory for the failed stage, and does not
+repeat already verified cold boots. Active previous owners, changed
+fixtures, incomplete intermediate stages, and a final visual-comparison
+failure cannot be skipped using resume.
+
+The initial `br` consolidation run exposed a real navigation assumption:
+the original Settings app can remember its System page when reentered.
+The workflow initially expected Settings main screen 17044 and timed out
+when the real screen was already System 1100087. That attempt remains
+failed evidence. The shared navigator now explicitly accepts the
+remembered System page only for the workflow's reentry path; the existing
+main/System/Date-Time page-regression path retains its original checks.
+The failed owner/helpers were stopped, and only the restored stage was
+retried after the two completed cold runs were revalidated.
+
+The final `hmi-mod-workflow-20261201-br` aggregate passed with the original
+and modified cold runs plus `restored-retry-1`. Their native
+Home/Media/Settings baselines took 406.09, 447.42, and 408.25 host seconds.
+The restored run then passed native English/German/English adjustment,
+exact 22-byte persistence rollback, and final Home/Media input. Clock
+glyph counts were 465/0/465 on Home and 380/0/380 on System, Date/Time,
+and returned Media. Both visible Settings menu regions were byte-identical
+across original/modded/restored captures. The modified PNG was additionally
+decoded and checked against its PPM; a menu crop confirmed its text was
+present despite an ambiguous full-image viewer display.
+
+All accepted owners and managed helpers exited zero. Every recorded
+owner/helper PID, including those from the retained failed attempt, was
+confirmed gone. The aggregate contains `workflow_verified: true` and
+`full_hmi_readiness_verified: false`, with the failed attempt preserved.
+All 177 focused Python tests pass. No original watchdog, startup gate,
+or backend-ready state was disabled/forced to obtain this result.
+
+### Native Wi-Fi controller investigation (local experiment)
+
+The `hmi-native-wifi-20261201-bs` bench established that the original
+QWDI driver can mount against the existing BCM4359 endpoint and create
+guest interfaces. The HMI bench did not start that driver automatically.
+Registration was not proof of working Wi-Fi: the original `wl ap` getter
+returned garbage, and the synthetic controller accepted unknown numeric
+commands using an incorrect odd/even GET/SET heuristic.
+
+The controller now implements explicit AP and frameburst GET/SET commands,
+validates their scalar inputs, preserves separate AP state per interface,
+and resets that state on controller boot. Known initialization settings
+are recorded explicitly; unknown numeric commands return a logged
+`BCME_UNSUPPORTED` instead of success. With no association, the BSSID
+query returns `BCME_NOTASSOCIATED`. Onboard Wi-Fi BAR accesses no longer
+require an unrelated RCC transport connection.
+
+The firmware-free `/arm/mh2p/wifi-ioctl-state` qtest exercises the actual
+PCIe windows, DMA request/completion rings, state changes, interface
+separation, invalid lengths/values/indices, ring wraparound, unsupported
+commands without response-buffer writes, and cold reset. It and eight
+related PCIe/PLL qtests pass.
+
+On the corrected `hmi-native-wifi-20261201-bt` bench, the original
+Home/Media baseline passed. Captured original-console output shows
+successful driver mounting, AP and frameburst `0 -> 1 -> 0` roundtrips,
+and an explicit unsupported-channel error. However, the combined probe
+exceeded the console's input-line limit and truncated its completion
+token. The probe remains failed evidence, not an accepted native run.
+Timeout diagnostics paused both guests; subsequent short requests failed,
+including after an explicit resume. Both benches were shut down by request
+and their owners/helpers exited zero.
+
+Live `shell` and `rcc-shell` requests now reject commands exceeding 960
+UTF-8 bytes before publication, leaving space for the transport marker
+inside the 1024-byte console line. The private owner enforces the same
+check. Split longer probes into shorter serialized requests. The focused
+Python suite, including byte-boundary and pre-publication tests, passes
+190 tests.
+
+No Wi-Fi readiness markers were created and no Connectivity/domain state
+was forced. The original Wi-Fi startup routine remains unwired. The model
+still does not execute the downloaded radio firmware, receive wireless
+frames, or provide a working AP. Its generic iovar handling, including
+virtual-interface creation, remains incomplete. These changes do not
+establish native Phone readiness or full HMI readiness.
+
+The subsequent `hmi-native-wifi-20261201-bu` run used short serialized
+requests and completed the native controller probe without transport
+timeouts. Exact console sequences verified AP and frameburst
+`0 -> 1 -> 0`, not merely successful setter exit codes. Original driver
+output now reported `name:wl0.1, bsscfgidx[1]` rather than the previous
+empty name and index -48. The original interface and controller both
+reported the same configured virtual-interface MAC. No Wi-Fi readiness
+markers were present; the original Home/Media baseline passed and all owned helpers exited
+zero on requested shutdown.
+
+That reply was traced against the original driver's unmodified
+`qwdi_device_create_if_continue` at 0x1d5d4 and its iovar helper at
+0x19590. The caller constructs a 20-byte version-zero creation structure
+with interface type at offset 14 and radio index at offset 16, then
+obtains its BSS index from the returned interface name. This local
+structure is not proof of the transmitted values: the subsequent native
+trace shows a padded 239-byte creation body and a `wl0.1` reply, not the
+previously inferred `wl1.1`. The model preserves the radio index actually
+received, stores per-interface MACs, and rejects malformed, unsupported,
+or capacity-exhausted creation requests.
+
+The next controller revision removes blanket iovar success as well:
+
+- Known initialization scalars, event masks, and multicast lists retain
+  their actual configured values and provide bounded readback.
+- Country defaults come from the original board NVRAM.
+- CLM chunks are validated and stored with bounded size, begin/end
+  sequencing, and reset handling. Regulatory tables are **not**
+  interpreted; storing bytes is not proof of working radio firmware.
+- BSS role configuration is recorded, but attempts to enable a BSS
+  return unsupported because the radio/data path is not implemented.
+- Unknown iovars return explicit unsupported errors. The capability
+  reply no longer advertises unsupported AP/STA/RSDB/radio features.
+
+Firmware-free tests additionally cover the exact interface response,
+MAC readback/isolation, invalid multicast MAC input, allocation limits,
+event-mask roundtrip, configuration isolation, multicast-list readback,
+NVRAM country layout, inactive BSS reporting, rejected BSS enable,
+unknown/malformed iovars, and CLM upload sequencing/capacity/reset.
+All eleven related Wi-Fi/PCIe/PLL qtests pass. This remains an idle
+controller/control-protocol experiment, not functional wireless
+networking, and it does not justify publishing native readiness markers.
+
+The strict-model `hmi-native-wifi-20261201-bv` probe failed its native MAC
+acceptance check; its passing firmware-free tests did not establish
+native compatibility. Saved QEMU stderr exposed padded SET_VAR payloads:
+`assoc_listen` contains 15 bytes after its name, `cur_etheraddr` contains
+18, and `event_msgs` contains 17. Requiring exact scalar/MAC lengths
+incorrectly rejected valid original-driver writes. These handlers now
+require the field's minimum size, ignore transport padding, and continue
+to reject truncated input without state mutation. Multicast lists
+similarly use their validated count rather than the padded buffer length.
+
+The original event subscription routine at 0x19758 explicitly builds
+GET/SET requests from a **16-byte** mask into a 28-byte ioctl buffer
+(0x19782 and 0x19aac). The model now uses that legacy mask size, not the
+ioctl buffer capacity. Regression cases cover padded scalar, MAC,
+multicast and event-mask writes, truncated requests, and a zero-filled
+256-byte interface-creation ioctl. The original CLM upload in the failed
+native run did pass validation and store all 4695 bytes in four chunks;
+this still does not establish regulatory processing or radio operation.
+
+The corrected `hmi-native-wifi-20261201-bw` run passed the original
+Home/Media baseline and its short serialized native controller probe:
+
+- The original driver mounted successfully and completed
+  `dhd_preinit_ioctls` with `ret[0]`.
+- Interface `wl0.1` and its configured virtual-interface MAC matched
+  original-driver output and controller readback.
+- AP and frameburst each read back exactly `0 -> 1 -> 0`.
+- The original driver's nonzero 128-bit event mask survived a changed
+  bit, exact readback, and exact rollback.
+- Original `assoc_listen` read back `10`, and unsupported channel ioctl
+  29 failed explicitly rather than returning success-shaped data.
+- The HMI JVM and native resource manager remained present after these
+  probes. No `/tmp/uap0`, `/tmp/uap1`, or `/tmp/mvloaded` was published.
+
+This verifies the corrected native control protocol, not Phone readiness
+or a working wireless data path. No radio/BSS readiness is fabricated.
+
+The private `probe_native_wifi_fast.py` now isolates original-driver
+testing from HMI startup. It boots only the diagnostic MMX, starts the
+original resource/PCI/network services, mounts the original QWDI driver
+and reads its virtual-interface MAC. Successful controls took 39--40
+seconds, including clean QEMU shutdown, rather than a paired HMI boot.
+It uses a storage snapshot and does not start RCC, the HMI, or a radio
+network. Optional short commands reuse that boot. The initial isolated
+attempt exposed a missing QNX pipe service; that dependency is now
+started explicitly. Skipping the original PCIe initializer was tested
+and failed, so it remains required.
+
+The `hmi-native-wifi-20261201-bx` paired control verified native
+administrative interface activation and rollback: bcm0 acquired its
+original address and `UP,RUNNING` flags, while truthfully reporting
+`status: no network`. No Wi-Fi readiness markers were published in that
+control, and all owned processes exited zero after requested shutdown.
+
+An opt-in private startup experiment, `MH2P_NATIVE_WIFI_STARTUP=1`,
+requires the explicit CPU-only Phone bench. It restores the omitted
+original network handoff only after the actual stack is running. The
+handoff is extracted from the guest's original `main_stage2.1.sh`,
+read back, compared byte-for-byte with the original source, and then
+executed without changing the original file. It next calls the original
+`start_wifi_driver`, with revision read from `/dev/nvsku/rev`, rather
+than mounting the radio manually. The first paired attempt correctly
+failed when its handoff hook did not run on the direct-owner path; the
+hook was moved to the actual post-network startup path.
+
+In `hmi-native-wifi-20261201-bz`, the original routine completed with
+revision 202 and status zero. Both original administrative interfaces
+were verified at their original addresses. Any `uap0`, `uap1`, and
+`mvloaded` markers in this profile are written by that original routine,
+not manually created by the launcher. These markers establish only the
+original script's administrative startup, **not** functioning RF,
+wireless traffic, BSS activation, or native Phone readiness. The opt-in
+is not enabled by default. Four private startup-helper tests and all
+88 shared PCIe/network evidence tests pass; the interface verifier now
+checks the actual /24 subnet broadcast rather than hard-coding the
+crossboard broadcast for Wi-Fi interfaces.
+
+The same `bz` boot subsequently reached the original Phone known-device
+selector (screen 2500164), after original connectionmanager and btstack
+initialization/run succeeded. Three Phone/Home native RCC/RSTP input
+round trips passed the existing exact-screen and 100,000 changed-content
+pixel checks. The original "Search for new phone" action reached screen
+2500165 ("Searching for phones", "No devices found"); a separate native
+back/search round trip passed the same checks. This is verified Phone
+**UI** operation, not verified Bluetooth discovery. No HCI inquiry was
+observed in the retained trace, the Home tile still displayed "Starting
+Telephone", and the Phone domain remained at `0x6f1e0e`.
+
+An initial exploratory tap encountered the original first-use/language
+wizard. It was cancelled, and English (UK) was restored through native
+Settings, with settled language-manager state and original persistence
+readback. No pre-wizard persistence record was captured, so exact
+byte-for-byte rollback of that record is not claimed. A diagnosis
+Settings-start request was correctly rejected by this profile's existing
+allowlist; native sidebar navigation was used instead. The unrelated
+navigation activation/GPS limitations remain.
+
+`phone-native-ui-result.json` records this scope and the evidence paths.
+Final original watchdog/health checks passed, Media was restored, and
+all owned paired-bench processes exited zero after requested shutdown.
+Pairing, calls, audio, wireless traffic, and full HMI readiness remain
+unverified. Future private startup runs additionally require exact AP
+and frameburst readbacks of 1 and all three original marker files; the
+live-session identity includes the startup helper and original handoff
+source. These stricter checks do not change the default-off opt-in.
+
+The subsequent `hmi-native-phone-20261201-ca` investigation separated
+the remaining Home telephone spinner from Wi-Fi startup. Original Phone
+and Connectivity models were already ready; the Home tile also requires
+AddressBook, whose original Explorer dependency repeatedly failed.
+The diagnostic storage image had no `/mnt/adb`, the target of the
+original `/var/app/explorer` symlink. Its partition numbering differs
+from the factory layout: diagnostic partition 12 contains recovery, not
+the factory encrypted AddressBook volume. Do not mount or format it as
+an AddressBook database.
+
+The private, explicit Phone bench now creates a separate **32 MiB
+volatile RAM disk** using the original `create_ramdisk` helper before
+application startup. It supplies only the original Explorer,
+AddressBook and Search directories with their original 0755 permissions
+and named owners; it rejects a pre-existing mount/device, records the
+readback, and does not supply factory data or readiness flags.
+`hmi-native-phone-20261201-cb` verified original Explorer running without
+a restart, AddressBook model 350 naturally ready, and the Home telephone
+tile displaying "Connect a phone" instead of "Starting Telephone".
+Three subsequent native Phone/Home round trips, search/back and return
+to Media passed. The original first-use wizard interrupted the first
+attempt; native Cancel restored Home without changing English (UK),
+and the interrupted attempt remains recorded as a failure.
+
+That boot was nevertheless **rejected** by a deliberate late-driver
+regression: read-only `mount` enumeration reproduced the original
+NVRM SIGBUS at GPU SCC initialization. Rejecting only
+`/dev/nvhost-gpu` was insufficient, even with opaque registration.
+The captured live namespace also contained `/dev/nvhost-ctrl-gpu` and
+`/dev/nvhost-as-gpu`. The private CPU-only guard now covers these
+GPU-specific paths too, while leaving global `/dev/nvhost-ctrl` and
+display paths untouched. This is explicitly unavailable GPU hardware,
+not successful emulation of GPU execution. The `cc` cold boot verified
+all three ordinary pathname opens were rejected with NVRM still alive,
+but raw `mount` enumeration still killed NVRM, this time in another
+Falcon initialization operation. These guards do **not** isolate every
+direct driver connection.
+
+The QNX `mount` reporting implementation traverses `/proc/mount` and
+stats individual server-handle entries directly. Those requests bypass
+ordinary device-path shadowing and can initialize unsupported hardware.
+The reproduced failures therefore occurred during an explicit broad
+hardware-enumerating diagnostic, not spontaneously during the accepted
+Phone interaction sequence. For this CPU-only HMI workflow, inspect
+specific mounted directories and filesystem information for known
+paths instead; do not treat raw `mount` listing as a harmless filesystem
+query. Full original GPU/multimedia hardware remains unsupported, and
+the failed `ca`, `cb` and `cc` runs are not sustained-readiness evidence.
+The functional checker now rejects recorded original NVRM termination,
+requires direct original NVRM/JVM process evidence, and revokes a prior
+baseline pass if later checks fail.
+
+Native Bluetooth remains a separate limitation: original configuration
+is invalid and the original provider reports no Bluetooth entitlement
+entries. No entitlements are invented or checks bypassed. Phone UI
+operation does not establish discovery, pairing, calls, audio or full
+HMI readiness.
+
+The final `hmi-native-phone-20261201-cd` cold boot passed the supported
+CPU-rendered workflow: three Home/Media round trips, three Phone/Home
+round trips, search/back and return to Media. All eleven Phone-workflow
+transitions met the exact original screen IDs and 100,000 changed-content
+pixel threshold. Original Explorer remained running with restart count
+zero, AddressBook/Phone/Connectivity models were ready, and final original
+NVRM/JVM and watchdog checks passed. Specific storage inspection with
+`df -k /mnt/adb` and directory readback did not trigger unsupported
+hardware initialization. All owned bench processes then exited zero
+after requested shutdown. The original first-use wizard was cancelled
+through native input without changing English (UK); interrupted attempts
+are retained.
+
+`phone-ui-result.json` is the scoped acceptance record. The optional
+original Bluetooth-state getter raised an original Java
+`NullPointerException`; this backend failure is explicitly retained,
+not interpreted as Bluetooth readiness or ignored in full-HMI
+acceptance. All 147 combined private Phone/startup/functional and shared
+HMI-control/PCIe evidence tests pass. This remains a limited HMI-mod
+bench, not a fully functional vehicle, wireless, audio or GPU emulator.
+
+The subsequent `hmi-phone-mod-20261201-ce` workflow passed three cold
+stages: original, clock-hidden overlay, and restored original. Every
+accepted stage verified Home/Media, native Phone selector/search/back,
+Settings, original NVRM/JVM health and enabled watchdogs, then shut down
+all owned processes with status zero. The restored stage also completed
+the original English/German/English Settings round trip. The aggregate
+`hmi-phone-mod-20261201-ce-workflow/result.json` retains the earlier
+failed attempts rather than replacing their evidence.
+
+The combined regression exposed native diagnosis transactions taking
+more than ten seconds. Settings screen transactions now have a bounded
+60-second timeout; the full baseline has a 900-second failure deadline
+with milestone polling, not an unconditional sleep. The original
+first-use wizard can also arrive at a later transition boundary.
+Automation cancels only its exact known screen/state, only once, verifies
+unchanged language, and restores the interrupted source through checked
+native transitions. Unexpected screens or repeated wizards still fail.
+
+The visual comparison requires the clock present in the original and
+restored captures and exactly zero clock pixels in the modified captures
+on Home, System, Date/Time, Media return, Phone selector and Phone search.
+Phone captures additionally require their screen-specific title and
+non-empty body; a logical screen ID alone is insufficient during an
+animation. The selector comparison uses the verified return frame before
+leaving Phone, not an earlier entry-animation frame. Settings menu
+content remains byte-identical across the clock-only modification.
+The strengthened comparison passed again against all three retained
+cold stages. The combined private/helper regression suite passes all
+204 tests.
+
+The stricter Phone renderer separately waits for the correct title/body
+regions to remain identical for at least 0.5 host seconds, excludes the
+clock and title spinner from that stability check, then reads the native
+screen and captures again. Its first cold attempt,
+`hmi-phone-render-20261201-cf`, correctly failed when the original
+first-use wizard arrived during that final readback; it is retained as a
+failed attempt and its owned guests were stopped. The same exact,
+one-time language-preserving recovery now applies at that readback as
+well as transition entry. The next retained attempt, `cg`, exposed the same
+first wizard during a transition rather than at its entry or final
+rendered check. Recovery now applies at each native screen readback:
+restore the source before input, or the target after input. Each
+restoration uses verified native transitions, unchanged language and
+the same single-cancellation guard; unexpected or repeated wizards still
+fail.
+
+The final `hmi-phone-render-20261201-ch` cold boot passed that strengthened
+acceptance on the actual clock-hidden HMI. All six principal Phone
+captures had settled, screen-specific title/body content and exactly
+zero clock pixels. The original first-use wizard was cancelled once
+through native input with English (UK) preserved, and verified Phone
+restoration produced one additional settled capture. The actual search
+frame displayed the original "Searching for phones" title and "No devices
+found" body, not an entry-animation frame. Original models, Explorer
+without restart, NVRM/JVM and enabled watchdog checks passed. The observer
+saved `phone-render-acceptance.json`, requested shutdown, and every owned
+helper and owner exited zero; no owned guests remained. The final live
+session records `control-closed` with stop reason `requested`.
+
+Together these results establish the repeatable private HMI-mod testing
+workflow, not complete PCM hardware emulation. Native GPU execution,
+real Bluetooth discovery/pairing/calls, audio, wireless traffic and
+vehicle/navigation services remain unsupported or unverified.

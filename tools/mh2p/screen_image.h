@@ -182,12 +182,18 @@ static void *screen_image_create(void *display, void *context, u32 target,
     if (!surface.width || surface.width > 2048 ||
         !surface.height || surface.height > 2048 ||
         surface.width * surface.height * 4 > 16 * 1024 * 1024 - 20 ||
-        surface.format != 0x20105321 ||
+        (surface.format != 0x20105321 && surface.format != 0x2010d121) ||
         (surface.layout != 1 && surface.layout != 3) ||
         surface.pitch < surface.width * 4 || surface.pitch > 16384 ||
         surface.offset > screen_image_api.size(surface.memory) ||
         surface.height > (screen_image_api.size(surface.memory) -
                           surface.offset) / surface.pitch) {
+        screen_log_value("pixmap width=", surface.width);
+        screen_log_value("pixmap height=", surface.height);
+        screen_log_value("pixmap format=", surface.format);
+        screen_log_value("pixmap layout=", surface.layout);
+        screen_log_value("pixmap pitch=", surface.pitch);
+        screen_log_value("pixmap allocation=", screen_image_api.size(surface.memory));
         screen_failure("unsupported native pixmap surface", 0x3009);
         goto fail;
     }
@@ -241,6 +247,29 @@ static struct ScreenImage *screen_texture_image(u32 texture)
         }
     }
     return 0;
+}
+
+static void screen_image_swap_channels(struct ScreenImage *image, void *pixels)
+{
+    unsigned char *rgba = pixels;
+    if (image->surface.format != 0x2010d121) {
+        return;
+    }
+    for (unsigned at = 0; at < image->bytes; at += 4) {
+        unsigned char channel = rgba[at];
+        rgba[at] = rgba[at + 2];
+        rgba[at + 2] = channel;
+    }
+}
+
+static int screen_image_transfer(struct ScreenImage *image, void *pixels,
+                                 int writing)
+{
+    if (writing) screen_image_swap_channels(image, pixels);
+    int ok = screen_surface_transfer(&image->surface, pixels, writing,
+                                     screen_image_api.read, screen_image_api.write);
+    if (writing || ok) screen_image_swap_channels(image, pixels);
+    return ok;
 }
 
 /*
@@ -311,9 +340,7 @@ static int screen_image_refresh(struct ScreenImage *image)
     if (image->dirty) return 1;
     int direct = screen_image_device_refresh(image);
     if (direct >= 0) return direct;
-    struct ScreenSurface *s = &image->surface;
-    if (!screen_surface_transfer(s, image->pixels, 0,
-                                 screen_image_api.read, screen_image_api.write)) {
+    if (!screen_image_transfer(image, image->pixels, 0)) {
         return 0;
     }
     if (!image->hosted || image->stale ||
@@ -379,14 +406,11 @@ static int screen_image_sync(void)
             screen_gl_failure("pixmap render readback failed", 0x502);
             return 0;
         }
-        if (!screen_surface_transfer(s, image->reply + 4, 1,
-                                     screen_image_api.read, screen_image_api.write)) {
+        if (!screen_image_transfer(image, image->reply + 4, 1)) {
             return 0;
         }
         if (!fast) {
-            if (!screen_surface_transfer(s, image->pixels, 0,
-                                          screen_image_api.read,
-                                          screen_image_api.write)) {
+            if (!screen_image_transfer(image, image->pixels, 0)) {
                 return 0;
             }
             if (memcmp(image->pixels, image->reply + 4, image->bytes)) {

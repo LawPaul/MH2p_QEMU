@@ -13,6 +13,17 @@ import time
 import uuid
 
 
+MAX_SHELL_COMMAND_BYTES = 960
+
+
+def validate_shell_command(command):
+    # Leave room for the transport's completion marker in the 1024-byte line.
+    if len(command.encode("utf-8")) > MAX_SHELL_COMMAND_BYTES:
+        raise ValueError(
+            f"Guest shell command exceeds {MAX_SHELL_COMMAND_BYTES} bytes; "
+            "split it into shorter serialized requests")
+
+
 class LiveSession:
     def __init__(self, directory, identity_files, idle_seconds=300, max_seconds=1800):
         if not 1 <= idle_seconds <= max_seconds <= 86400:
@@ -101,6 +112,8 @@ def control_transaction(directory, timeout):
 
 def request_control(directory, action, command="", timeout=120):
     """Keep ambiguous transactions blocked, even after a client timeout."""
+    if action in ("shell", "rcc-shell"):
+        validate_shell_command(command)
     directory = Path(directory)
     with control_transaction(directory, timeout) as deadline:
         inflight = directory / "control-inflight.json"

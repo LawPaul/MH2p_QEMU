@@ -530,12 +530,23 @@ enum {
 #define D2H_DEV_D3_ACK      0x1
 
 #define BCME_BADARG     (-2)
+#define BCME_NOTASSOCIATED (-17)
+#define BCME_NORESOURCE (-22)
+#define BCME_UNSUPPORTED (-23)
 
 /* wlioctl command numbers */
 #define WLC_GET_MAGIC       0
 #define WLC_GET_VERSION     1
 #define WLC_UP              2
 #define WLC_DOWN            3
+#define WLC_SET_PROMISC     10
+#define WLC_GET_BSSID       23
+#define WLC_SET_REGULATORY  47
+#define WLC_SET_PM          86
+#define WLC_GET_AP          117
+#define WLC_SET_AP          118
+#define WLC_GET_FAKEFRAG    218
+#define WLC_SET_FAKEFRAG    219
 #define WLC_GET_UP          162
 #define WLC_GET_REVINFO     98
 #define WLC_GET_BANDLIST    140
@@ -551,6 +562,14 @@ typedef struct HostBuf {
 } HostBuf;
 
 #define NBUFS 256
+#define FW_EVENT_MASK_SIZE 16
+#define FW_CLM_MAX_SIZE 65536
+#define FW_MCAST_MAX 64
+
+static const char *const fw_scalar_iovars[] = {
+    "assoc_listen", "assoc_retry_max", "vlan_mode", "wme_apsd",
+    "wme_qosinfo", "wme_auto_trigger", "apsta", "allmulti",
+};
 
 typedef struct BufQueue {
     HostBuf buf[NBUFS];
@@ -570,6 +589,21 @@ struct FwState {
     bool ioctl_pending;
     bool d2h_posted;
     bool up;                                   /* WLC_UP / WLC_DOWN state */
+    bool ap[16];
+    bool interface_created[16];
+    bool mac_valid[16];
+    uint8_t mac[16][6];
+    uint32_t scalar[16][ARRAY_SIZE(fw_scalar_iovars)];
+    uint8_t event_mask[FW_EVENT_MASK_SIZE];
+    uint8_t multicast[16][4 + FW_MCAST_MAX * 6];
+    uint32_t multicast_count[16];
+    uint8_t clm[FW_CLM_MAX_SIZE];
+    unsigned clm_len;
+    bool clm_receiving;
+    bool frameburst;
+    bool promisc;
+    bool regulatory;
+    uint32_t power_mode;
 };
 
 static bool fw_log_on(void)
@@ -722,17 +756,316 @@ static void fw_macaddr(MH2PBCM4359 *b, uint8_t mac[6])
     }
 }
 
+static int fw_interface_create(MH2PBCM4359 *b, const uint8_t *input,
+                                unsigned inlen, uint8_t *output,
+                                unsigned *outlen)
+{
+    FwState *f = b->fw;
+    unsigned index;
+    unsigned radio;
+    uint8_t mac[6];
+
+    /* QWDI's version 0 request includes iftype at 14 and wlc_index at 16. */
+    if (inlen < 20 || *outlen < 26) {
+        *outlen = 0;
+        return BCME_BADARG;
+    }
+    if (lduw_le_p(input) != 0 || (ldl_le_p(input + 4) & ~2u) ||
+        input[14] > 1 || ldl_le_p(input + 16) > 1) {
+        *outlen = 0;
+        return BCME_UNSUPPORTED;
+    }
+    for (index = 1; index < ARRAY_SIZE(f->interface_created); index++) {
+        if (!f->interface_created[index]) {
+            break;
+        }
+    }
+    if (index == ARRAY_SIZE(f->interface_created)) {
+        *outlen = 0;
+        return BCME_NORESOURCE;
+    }
+    if (ldl_le_p(input + 4) & 2) {
+        memcpy(mac, input + 8, sizeof(mac));
+        if ((mac[0] & 1) || !memcmp(mac, (uint8_t[6]){ 0 }, sizeof(mac))) {
+            *outlen = 0;
+            return BCME_BADARG;
+        }
+    } else {
+        fw_macaddr(b, mac);
+        mac[0] |= 2;
+        mac[5] += index;
+    }
+    f->interface_created[index] = true;
+    f->ap[index] = input[14];
+    radio = ldl_le_p(input + 16);
+    f->mac_valid[index] = true;
+    memcpy(f->mac[index], mac, sizeof(mac));
+    memset(output, 0, 26);
+    memcpy(output + 2, mac, sizeof(mac));
+    snprintf((char *)output + 8, 16, "wl%u.%u", radio, index);
+    output[24] = index;
+    *outlen = 26;
+    FW_LOG("created interface %u (%s)\n", index, output + 8);
+    return 0;
+}
+
+static int fw_clm_upload(FwState *f, const uint8_t *data, unsigned len)
+{
+    unsigned flags, bytes, offset;
+
+    if (len < 12) {
+        return BCME_BADARG;
+    }
+    flags = lduw_le_p(data);
+    bytes = ldl_le_p(data + 4);
+    if ((flags & ~7u) != 0x1000 || lduw_le_p(data + 2) != 2 ||
+        ldl_le_p(data + 8) != 0) {
+        return BCME_UNSUPPORTED;
+    }
+    offset = flags & 2 ? 0 : f->clm_len;
+    if ((!f->clm_receiving && !(flags & 2)) ||
+        bytes > len - 12 || bytes > sizeof(f->clm) - offset) {
+        return BCME_BADARG;
+    }
+    memcpy(f->clm + offset, data + 12, bytes);
+    f->clm_len = offset + bytes;
+    f->clm_receiving = !(flags & 4);
+    FW_LOG("stored CLM chunk %u bytes, total %u, end %u "
+           "(regulatory tables not interpreted)\n",
+           bytes, f->clm_len, !!(flags & 4));
+    return 0;
+}
+
+static int fw_iovar(MH2PBCM4359 *b, uint8_t ifidx, bool set, uint8_t *buf,
+                     unsigned inlen, unsigned *outlen)
+{
+    FwState *f = b->fw;
+    unsigned nl = strnlen((char *)buf, inlen);
+    unsigned max = *outlen, size;
+    uint8_t *data;
+    char name[64];
+
+    *outlen = 0;
+    if (!nl || nl >= sizeof(name) || nl == inlen) {
+        return BCME_BADARG;
+    }
+    memcpy(name, buf, nl + 1);
+    data = buf + nl + 1;
+    size = inlen - nl - 1;
+    FW_LOG("%s iovar '%s' if %u (in %u out %u)\n",
+           set ? "set" : "get", name, ifidx, size, max);
+    for (unsigned i = 0; i < ARRAY_SIZE(fw_scalar_iovars); i++) {
+        if (strcmp(name, fw_scalar_iovars[i])) {
+            continue;
+        }
+        if (set) {
+            if (size < 4) {
+                return BCME_BADARG;
+            }
+            f->scalar[ifidx][i] = ldl_le_p(data);
+        } else {
+            if (max < 4) {
+                return BCME_BADARG;
+            }
+            stl_le_p(buf, f->scalar[ifidx][i]);
+            *outlen = 4;
+        }
+        return 0;
+    }
+    if (!strcmp(name, "interface_create") && !set) {
+        *outlen = max;
+        return fw_interface_create(b, data, size, buf, outlen);
+    }
+    if (!strcmp(name, "clmload") && set) {
+        return fw_clm_upload(f, data, size);
+    }
+    if (!strcmp(name, "event_msgs")) {
+        if (set) {
+            if (size < sizeof(f->event_mask)) {
+                return BCME_BADARG;
+            }
+            memcpy(f->event_mask, data, sizeof(f->event_mask));
+        } else {
+            if (max < sizeof(f->event_mask)) {
+                return BCME_BADARG;
+            }
+            memcpy(buf, f->event_mask, sizeof(f->event_mask));
+            *outlen = sizeof(f->event_mask);
+        }
+        return 0;
+    }
+    if (!strcmp(name, "mcast_list")) {
+        if (set) {
+            unsigned count;
+
+            if (size < 4) {
+                return BCME_BADARG;
+            }
+            count = ldl_le_p(data);
+            if (count > FW_MCAST_MAX || size < 4 + count * 6) {
+                return BCME_BADARG;
+            }
+            memcpy(f->multicast[ifidx], data, 4 + count * 6);
+            f->multicast_count[ifidx] = count;
+        } else {
+            unsigned bytes = 4 + f->multicast_count[ifidx] * 6;
+
+            if (max < bytes) {
+                return BCME_BADARG;
+            }
+            memcpy(buf, f->multicast[ifidx], bytes);
+            *outlen = bytes;
+        }
+        return 0;
+    }
+    if (!strcmp(name, "cur_etheraddr")) {
+        if (set) {
+            if (size < 6 || (data[0] & 1) ||
+                !memcmp(data, (uint8_t[6]){ 0 }, 6)) {
+                return BCME_BADARG;
+            }
+            memcpy(f->mac[ifidx], data, 6);
+            f->mac_valid[ifidx] = true;
+        } else {
+            if (max < 6) {
+                return BCME_BADARG;
+            }
+            if (f->mac_valid[ifidx]) {
+                memcpy(buf, f->mac[ifidx], 6);
+            } else {
+                fw_macaddr(b, buf);
+            }
+            *outlen = 6;
+        }
+        return 0;
+    }
+    if (!strcmp(name, "bss")) {
+        unsigned index, mode;
+
+        if (size < (set ? 8 : 4)) {
+            return BCME_BADARG;
+        }
+        index = ldl_le_p(data);
+        if (index >= ARRAY_SIZE(f->ap)) {
+            return BCME_BADARG;
+        }
+        if (set) {
+            mode = ldl_le_p(data + 4);
+            if (mode == 2 || mode == 3) {
+                f->interface_created[index] = true;
+                f->ap[index] = mode == 3;
+            } else if (mode != 0) {
+                /* Enabling a BSS requires the unmodelled radio/data path. */
+                return BCME_UNSUPPORTED;
+            }
+        } else {
+            if (max < 4) {
+                return BCME_BADARG;
+            }
+            stl_le_p(buf, 0); /* No BSS can run without the radio/data path. */
+            *outlen = 4;
+        }
+        return 0;
+    }
+    if (!strcmp(name, "country") && !set) {
+        char country[4], revision[16];
+        unsigned long rev;
+
+        if (max < 12) {
+            return BCME_BADARG;
+        }
+        if (!nvram_get(b, "ccode", country, sizeof(country)) ||
+            !nvram_get(b, "regrev", revision, sizeof(revision)) ||
+            qemu_strtoul(revision, NULL, 0, &rev) || rev > UINT32_MAX) {
+            return BCME_UNSUPPORTED;
+        }
+        memset(buf, 0, 12);
+        memcpy(buf, country, strlen(country));
+        stl_le_p(buf + 4, rev);
+        memcpy(buf + 8, country, strlen(country));
+        *outlen = 12;
+        return 0;
+    }
+    if ((!strcmp(name, "ver") || !strcmp(name, "cap")) && !set) {
+        const char *value = !strcmp(name, "ver") ?
+            "wl0: BCM4359 emulated 9.40.100 (r0) FWID 01-0\n" : "";
+        unsigned bytes = strlen(value) + 1;
+
+        if (max < bytes) {
+            return BCME_BADARG;
+        }
+        memcpy(buf, value, bytes);
+        *outlen = bytes;
+        return 0;
+    }
+    qemu_log_mask(LOG_UNIMP, "bcm4359: unsupported %s iovar '%s'\n",
+                  set ? "set" : "get", name);
+    return BCME_UNSUPPORTED;
+}
+
 /*
  * Control request: returns the BCME status.  'buf' holds the request
  * payload (inlen bytes) and receives the response; *outlen is the host's
  * output length on entry and the response length on return.
  */
-static int fw_ioctl(MH2PBCM4359 *b, uint32_t cmd, uint8_t *buf, unsigned inlen,
-                    unsigned *outlen)
+static int fw_ioctl(MH2PBCM4359 *b, uint8_t ifidx, uint32_t cmd, uint8_t *buf,
+                    unsigned inlen, unsigned *outlen)
 {
     unsigned len = *outlen;
 
+    if (ifidx >= ARRAY_SIZE(b->fw->ap)) {
+        *outlen = 0;
+        return BCME_BADARG;
+    }
     switch (cmd) {
+    case WLC_GET_AP:
+    case WLC_GET_FAKEFRAG:
+        if (len < 4) {
+            *outlen = 0;
+            return BCME_BADARG;
+        }
+        stl_le_p(buf, cmd == WLC_GET_AP ? b->fw->ap[ifidx] :
+                                        b->fw->frameburst);
+        *outlen = 4;
+        return 0;
+    case WLC_SET_AP:
+    case WLC_SET_FAKEFRAG:
+    case WLC_SET_PROMISC:
+    case WLC_SET_REGULATORY:
+    case WLC_SET_PM: {
+        uint32_t value;
+
+        *outlen = 0;
+        if (inlen != 4) {
+            return BCME_BADARG;
+        }
+        value = ldl_le_p(buf);
+        if (value > (cmd == WLC_SET_PM ? 2 : 1)) {
+            return BCME_BADARG;
+        }
+        switch (cmd) {
+        case WLC_SET_AP:
+            b->fw->ap[ifidx] = value;
+            break;
+        case WLC_SET_FAKEFRAG:
+            b->fw->frameburst = value;
+            break;
+        case WLC_SET_PROMISC:
+            b->fw->promisc = value;
+            break;
+        case WLC_SET_REGULATORY:
+            b->fw->regulatory = value;
+            break;
+        case WLC_SET_PM:
+            b->fw->power_mode = value;
+            break;
+        }
+        FW_LOG("ioctl %u if %u set %u\n", cmd, ifidx, value);
+        return 0;
+    }
+    case WLC_GET_BSSID:
+        *outlen = 0;
+        return BCME_NOTASSOCIATED;
     case WLC_GET_MAGIC:
         if (len >= 4) {
             stl_le_p(buf, WLC_IOCTL_MAGIC);
@@ -777,38 +1110,14 @@ static int fw_ioctl(MH2PBCM4359 *b, uint32_t cmd, uint8_t *buf, unsigned inlen,
             stl_le_p(buf + 8, 2);              /* 2.4 GHz */
         }
         return 0;
-    case WLC_GET_VAR: {
-        char name[64];
-        size_t nl = strnlen((char *)buf, MIN(inlen, sizeof(name) - 1));
-
-        memcpy(name, buf, nl);
-        name[nl] = 0;
-        FW_LOG("get iovar '%s' (out %u)\n", name, len);
-        memset(buf, 0, len);
-        if (!strcmp(name, "cur_etheraddr") && len >= 6) {
-            fw_macaddr(b, buf);
-        } else if (!strcmp(name, "ver")) {
-            pstrcpy((char *)buf, len,
-                    "wl0: BCM4359 emulated 9.40.100 (r0) FWID 01-0\n");
-        } else if (!strcmp(name, "cap")) {
-            pstrcpy((char *)buf, len, "ap sta wme 802.11d 802.11h rm cqa cac "
-                    "dualband ampdu ampdu_tx ampdu_rx radio_pwrsave rsdb\n");
-        }
-        return 0;
-    }
+    case WLC_GET_VAR:
     case WLC_SET_VAR:
-        FW_LOG("set iovar '%.*s'\n", (int)strnlen((char *)buf, MIN(inlen, 48)),
-               (char *)buf);
-        *outlen = 0;
-        return 0;
+        return fw_iovar(b, ifidx, cmd == WLC_SET_VAR, buf, inlen, outlen);
     default:
-        FW_LOG("ioctl %u (in %u out %u)\n", cmd, inlen, len);
-        if (cmd & 1) {                         /* WLC_SET_*: accepted */
-            *outlen = 0;
-        } else {
-            memset(buf, 0, len);
-        }
-        return 0;
+        qemu_log_mask(LOG_UNIMP, "bcm4359: unsupported ioctl %u "
+                      "(in %u out %u)\n", cmd, inlen, len);
+        *outlen = 0;
+        return BCME_UNSUPPORTED;
     }
 }
 
@@ -831,7 +1140,7 @@ static bool fw_do_ioctl(MH2PBCM4359 *b, const uint8_t *req)
     buf = g_malloc0(MAX(inlen, outmax) + 1);
     dma(b, addr, buf, inlen, false);
     len = outmax;
-    status = fw_ioctl(b, cmd, buf, inlen, &len);
+    status = fw_ioctl(b, req[1], cmd, buf, inlen, &len);
     len = MIN(len, rb.len);
 
     put_hdr(msg, MSG_IOCTLPTR_REQ_ACK, req[1], ldl_le_p(req + 4));

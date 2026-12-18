@@ -45,6 +45,8 @@ struct MH2PRCCDSP {
     uint32_t diagnostic_cycles_per_tick;
     uint32_t event_levels[4], pending_events[4];
     bool clock_running, failed, executing, pending_reset;
+    void (*reset_complete)(void *opaque);
+    void *reset_opaque;
     QEMUTimer *timer;
     int64_t next_tick;
     GModule *module;
@@ -239,7 +241,8 @@ static void dsp_pace_clock(uint32_t cycles, int64_t step_ns)
         return;
     }
     virt = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    if (wall - prev_call > 50 * SCALE_MS) {
+    if (wall - prev_call -
+        (getenv("MH2P_DSP_PACE_SLOW_STEP") ? step_ns : 0) > 50 * SCALE_MS) {
         last_wall = 0;
         done = busy_ns = 0;
     }
@@ -333,6 +336,7 @@ static void dsp_tick(void *opaque)
         dsp_stop(s);
         s->pending_reset = s->failed = false;
         memset(s->pending_events, 0, sizeof(s->pending_events));
+        s->reset_complete(s->reset_opaque);
         return;
     }
     if (result != 0) {
@@ -509,6 +513,14 @@ static bool dsp_get_failed(Object *obj, Error **errp)
     return MH2P_RCC_DSP(obj)->failed;
 }
 
+static void dsp_get_clock_rate(Object *obj, Visitor *v, const char *name,
+                               void *opaque, Error **errp)
+{
+    uint32_t value = cpu_clock_get_rate_ppm();
+
+    visit_type_uint32(v, name, &value, errp);
+}
+
 static void dsp_get_cycle_budget(Object *obj, Visitor *v, const char *name,
                                  void *opaque, Error **errp)
 {
@@ -624,6 +636,8 @@ static void dsp_init(Object *obj)
     object_property_add(obj, "diagnostic-cycles-per-tick", "uint32",
                          dsp_get_cycle_budget, dsp_set_cycle_budget, NULL, NULL);
     object_property_add_bool(obj, "failed", dsp_get_failed, NULL);
+    object_property_add(obj, "diagnostic-clock-rate-ppm", "uint32",
+                        dsp_get_clock_rate, NULL, NULL, NULL);
     object_property_add_str(obj, "error", dsp_get_error, NULL);
     object_property_add(obj, "registers", "uint32List",
                          dsp_get_registers, NULL, NULL, NULL);
@@ -646,7 +660,9 @@ static void dsp_finalize(Object *obj)
 }
 
 DeviceState *mh2p_rcc_dsp_create(Object *owner, DeviceState *mmu[2],
-                                const char *backend)
+                                const char *backend,
+                                void (*reset_complete)(void *opaque),
+                                void *reset_opaque)
 {
     DeviceState *dev = qdev_new(TYPE_MH2P_RCC_DSP);
     MH2PRCCDSP *s = MH2P_RCC_DSP(dev);
@@ -660,6 +676,8 @@ DeviceState *mh2p_rcc_dsp_create(Object *owner, DeviceState *mmu[2],
         { "dsp1-l1d", 0x40f00000, 0x8000 },
     };
 
+    s->reset_complete = reset_complete;
+    s->reset_opaque = reset_opaque;
     object_property_add_child(owner, "dsp1", OBJECT(dev));
     s->module = g_module_open(backend, G_MODULE_BIND_LOCAL);
     if (!s->module) {

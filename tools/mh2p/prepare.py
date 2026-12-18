@@ -53,8 +53,10 @@ def decode_loadimg(raw):
     }
 
 
-def diagnostic_shell(image, fs_offset):
+def diagnostic_shell(image, fs_offset, priority=None):
     """Replace only the pinned image's startup script and ImageFS checksum."""
+    if priority is not None and (type(priority) is not int or not 1 <= priority <= 63):
+        raise ValueError("Diagnostic shell priority must be an integer from 1 to 63")
     fs_size, directory_end, cursor = struct.unpack_from("<III", image, fs_offset + 8)
     if not 88 <= cursor <= directory_end <= fs_size - 4:
         raise ValueError("Invalid ImageFS directory")
@@ -84,7 +86,8 @@ def diagnostic_shell(image, fs_offset):
         b"#!/bin/ksh\n"
         b"echo 'MH2P diagnostic shell: normal services are NOT started.'\n"
         b"export PS1='mh2p# '\n"
-        b"exec /bin/ksh -i\n"
+        + (f"exec on -p {priority} /bin/ksh -i\n".encode()
+           if priority is not None else b"exec /bin/ksh -i\n")
     )
     if len(script) > size:
         raise ValueError("Diagnostic shell script does not fit")

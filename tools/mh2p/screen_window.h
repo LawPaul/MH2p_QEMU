@@ -101,12 +101,12 @@ static void screen_log(const char *message)
 
 static void screen_log_value(const char *label, u32 value)
 {
-    char hex[11] = "0x00000000\n";
+    char hex[] = "0x00000000\n";
     for (unsigned i = 0; i < 8; i++)
         hex[9-i] = "0123456789abcdef"[(value >> (4*i)) & 15];
     write(2, "glbridge-screen: ", 17);
     write(2, label, strlen(label));
-    write(2, hex, sizeof(hex));
+    write(2, hex, sizeof(hex) - 1);
 }
 
 static int screen_failure(const char *message, i32 error)
@@ -354,7 +354,9 @@ static u32 *screen_surface_dma_descriptor(const struct ScreenSurface *s,
     const char *dma = getenv("GLBRIDGE_SURFACE_DMA");
     unsigned extent = screen_surface_extent(s);
 
-    if (!bulk || !extent || (dma && !strcmp(dma, "0"))) {
+    /* The bridge DMA descriptor has no channel-order metadata. */
+    if (!bulk || !extent || s->format != 0x20105321 ||
+        (dma && !strcmp(dma, "0"))) {
         screen_surface_dma_fallback((magic & 0xff00) | 1 | (s->layout << 4));
         return 0;
     }

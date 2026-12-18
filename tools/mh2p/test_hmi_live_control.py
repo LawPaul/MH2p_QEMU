@@ -13,6 +13,20 @@ import hmi_live_control as control
 
 
 class LiveControlTests(unittest.TestCase):
+    def test_shell_byte_limit_rejected_before_publication(self):
+        for action in ("shell", "rcc-shell"):
+            for command in ("x" * 961, "\u00e9" * 481):
+                with self.subTest(action=action, command_bytes=len(command.encode())), \
+                        tempfile.TemporaryDirectory() as directory:
+                    with self.assertRaisesRegex(ValueError, "split it"):
+                        control.request_control(directory, action, command)
+                    self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_shell_byte_limit_accepts_boundary(self):
+        for command in ("x" * 960, "\u00e9" * 480):
+            with self.subTest(command_bytes=len(command.encode())):
+                control.validate_shell_command(command)
+
     def test_service_health_cli_uses_existing_serialized_actions(self):
         for action in ("health", "startup", "persistence-health"):
             with self.subTest(action=action), \

@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
+#include "qemu/bswap.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "system/address-spaces.h"
@@ -23,12 +24,159 @@
 #define GK20A_MC_ENABLE_MASK 0x3830317cU
 #define GK20A_MC_ELPG_ENABLE_MASK 0x20100004U
 
+/*
+ * PTOP_DEVICE_INFO: GR and CE2 share runlist 0 and PBDMA 0. The interrupt
+ * and reset enums match their MC bit positions. This is topology only;
+ * neither engine accepts execution commands.
+ */
+static const uint32_t gk20a_device_info[] = {
+    BIT(31) | (12U << 15) | (12U << 9) | 0x3e, 3,
+    BIT(31) | (1U << 26) | (21U << 15) | (21U << 9) | 0x3e, 0xf,
+};
+
+/*
+ * Clock/power-gating profile bits (gk20a_gating_reglist.c) and documented
+ * THERM control fields. Automatic gating is not modelled; these registers
+ * retain configuration, not execution status.
+ */
+static const struct {
+    uint32_t offset;
+    uint32_t mask;
+} gk20a_clock_config[] = {
+    { 0x001c00, 0x00000042 }, { 0x001c04, 0x000000fe },
+    { 0x020200, 0x00ffff3f }, { 0x020204, 0x00ffff3f },
+    { 0x020288, 0xffffffff }, { 0x02028c, 0xffffffff },
+    { 0x0206b8, 0x0000000f }, { 0x100c98, 0x00000242 },
+    { 0x100d10, 0x0000c242 }, { 0x100d1c, 0x00000042 },
+    { 0x100d30, 0x0000c242 }, { 0x100d3c, 0x00000242 },
+    { 0x100d48, 0x0000c242 }, { 0x106f24, 0x0000c242 },
+    { 0x106f28, 0x000007fe }, { 0x10e48c, 0x0000003e },
+    { 0x120048, 0x00000049 }, { 0x1200a8, 0x00000001 },
+    { 0x17e030, 0x00000044 }, { 0x17e040, 0x00000044 },
+    { 0x17e050, 0x00fffffe }, { 0x17ea60, 0x00000044 },
+    { 0x17ea68, 0x00000044 }, { 0x17ea70, 0x00000044 },
+    { 0x17ea78, 0x00000044 }, { 0x17ea98, 0xfffffffe },
+    { 0x1b4124, 0x00000001 }, { 0x1b8018, 0x000001ff },
+    { 0x1bc018, 0x000001ff }, { 0x1be018, 0x000001ff },
+    { 0x4041f0, 0x00004046 }, { 0x4041f4, 0x03fffffe },
+    { 0x4041f8, 0x10940000 }, { 0x4041fc, 0xff00a725 },
+    { 0x405860, 0x00004042 }, { 0x405864, 0x000001fe },
+    { 0x405868, 0x10940000 }, { 0x40586c, 0xff00a725 },
+    { 0x40590c, 0x00004044 }, { 0x405910, 0xfffffffe },
+    { 0x405914, 0x10940000 }, { 0x405924, 0xff00a725 },
+    { 0x405bf0, 0x00004044 }, { 0x405bf8, 0x10940000 },
+    { 0x405bfc, 0xff00a725 }, { 0x406000, 0x00004044 },
+    { 0x406004, 0x0001fffe }, { 0x406008, 0x10940000 },
+    { 0x40600c, 0xff00a725 }, { 0x407000, 0x00004041 },
+    { 0x407004, 0x0000001e }, { 0x407008, 0x10140000 },
+    { 0x40700c, 0xff00000a }, { 0x4078c0, 0x00000042 },
+    { 0x4078c4, 0x000001fe }, { 0x4078c8, 0x10940000 },
+    { 0x4078cc, 0xff00a725 }, { 0x408040, 0x00004044 },
+    { 0x408044, 0x000007fe }, { 0x408048, 0x10940000 },
+    { 0x40804c, 0xff00a725 }, { 0x408810, 0x00004042 },
+    { 0x408814, 0x0001fffe }, { 0x408818, 0x00004042 },
+    { 0x40881c, 0x0001fffe }, { 0x408820, 0x10940000 },
+    { 0x408824, 0xff00a725 }, { 0x408828, 0x10940000 },
+    { 0x40882c, 0xff00a725 }, { 0x4089a8, 0x00004042 },
+    { 0x4089ac, 0x0001fffe }, { 0x4089b0, 0x00000042 },
+    { 0x4089b8, 0x00004042 }, { 0x4089c0, 0x10940000 },
+    { 0x4089c4, 0xff00a725 }, { 0x4089c8, 0x10940000 },
+    { 0x4089cc, 0xff00a725 }, { 0x4089d0, 0x10940000 },
+    { 0x4089d4, 0xff00a725 }, { 0x408a24, 0x000001ff },
+    { 0x408a80, 0x00004042 }, { 0x408a84, 0x0001fffe },
+    { 0x408a88, 0x00004042 }, { 0x408a8c, 0x0001fffe },
+    { 0x408a90, 0x00004042 }, { 0x408a94, 0x0001fffe },
+    { 0x408a98, 0x00004042 }, { 0x408a9c, 0x0001fffe },
+    { 0x408aa0, 0x00004042 }, { 0x408aa4, 0x0001fffe },
+    { 0x408aa8, 0x00004042 }, { 0x408aac, 0x0001fffe },
+    { 0x408ac0, 0x10940000 }, { 0x408ac4, 0xff00a725 },
+    { 0x408ac8, 0x10940000 }, { 0x408acc, 0xff00a725 },
+    { 0x408ad0, 0x10940000 }, { 0x408ad4, 0xff00a725 },
+    { 0x408ad8, 0x10940000 }, { 0x408adc, 0xff00a725 },
+    { 0x408ae0, 0x10940000 }, { 0x408ae4, 0xff00a725 },
+    { 0x408ae8, 0x10940000 }, { 0x408aec, 0xff00a725 },
+    { 0x409890, 0x0000007f }, { 0x409894, 0x0003fffe },
+    { 0x409898, 0x10140000 }, { 0x40989c, 0xff00000a },
+    { 0x4098b0, 0x0000007f }, { 0x418388, 0x00000001 },
+    { 0x418500, 0x00004044 }, { 0x418504, 0x0001fffe },
+    { 0x418510, 0x10940000 }, { 0x418514, 0xff00a725 },
+    { 0x418608, 0x00004042 }, { 0x41860c, 0x000001fe },
+    { 0x418610, 0x10940000 }, { 0x418614, 0xff00a725 },
+    { 0x418688, 0x00004042 }, { 0x41868c, 0x0000001e },
+    { 0x418690, 0x10940000 }, { 0x418694, 0xff00a725 },
+    { 0x418718, 0x00000042 }, { 0x41871c, 0x0000003e },
+    { 0x418720, 0x10940000 }, { 0x418724, 0xff00a725 },
+    { 0x418828, 0x00000044 }, { 0x41882c, 0x0001fffe },
+    { 0x418840, 0x10940000 }, { 0x418844, 0xff00a725 },
+    { 0x418970, 0x00004042 }, { 0x418974, 0x0001fffe },
+    { 0x418978, 0x10940000 }, { 0x41897c, 0xff00a725 },
+    { 0x418bbc, 0x00004042 }, { 0x418bc0, 0x000001fe },
+    { 0x418bc4, 0x10940000 }, { 0x418bc8, 0xff00a725 },
+    { 0x418c70, 0x00004044 }, { 0x418c74, 0xfffffffe },
+    { 0x418c78, 0x10940000 }, { 0x418c7c, 0xff00a725 },
+    { 0x418cf0, 0x00004044 }, { 0x418cf4, 0xfffffffe },
+    { 0x418cf8, 0x10940000 }, { 0x418cfc, 0xff00a725 },
+    { 0x418d70, 0x00004044 }, { 0x418d74, 0xfffffffe },
+    { 0x418d78, 0x10940000 }, { 0x418d7c, 0xff00a725 },
+    { 0x418e0c, 0x00004044 }, { 0x418e10, 0xfffffffe },
+    { 0x418e14, 0x10940000 }, { 0x418e18, 0xff00a725 },
+    { 0x418f0c, 0x00004044 }, { 0x418f10, 0xfffffffe },
+    { 0x418f14, 0x10940000 }, { 0x418f18, 0xff00a725 },
+    { 0x419020, 0x00004042 }, { 0x419024, 0x000001fe },
+    { 0x419030, 0x10940000 }, { 0x419038, 0x00000042 },
+    { 0x419050, 0xff00a725 }, { 0x419868, 0x00000043 },
+    { 0x41986c, 0x00fffffe }, { 0x419870, 0x10940000 },
+    { 0x419874, 0xff00a725 }, { 0x419a40, 0x00004042 },
+    { 0x419a44, 0x0000000e }, { 0x419a48, 0x00004042 },
+    { 0x419a4c, 0x000001fe }, { 0x419a50, 0x00004042 },
+    { 0x419a54, 0x0000003e }, { 0x419a58, 0x00004042 },
+    { 0x419a5c, 0x0000000e }, { 0x419a60, 0x00004042 },
+    { 0x419a64, 0x000001fe }, { 0x419a68, 0x00004042 },
+    { 0x419a6c, 0x0000000e }, { 0x419a70, 0x00004042 },
+    { 0x419a74, 0x0000000e }, { 0x419a78, 0x00004042 },
+    { 0x419a7c, 0x0000003e }, { 0x419a80, 0x00004042 },
+    { 0x419a84, 0x0000000e }, { 0x419a88, 0x10940000 },
+    { 0x419a8c, 0xff00a725 }, { 0x419a90, 0x10940000 },
+    { 0x419a94, 0xff00a725 }, { 0x419a98, 0x10940000 },
+    { 0x419a9c, 0xff00a725 }, { 0x419aa0, 0x10940000 },
+    { 0x419aa4, 0xff00a725 }, { 0x419acc, 0x00004047 },
+    { 0x419ad0, 0x0000000e }, { 0x419ad4, 0x10940000 },
+    { 0x419ad8, 0xff00a725 }, { 0x419c70, 0x00004045 },
+    { 0x419c74, 0x0000001e }, { 0x419c78, 0x10940000 },
+    { 0x419c7c, 0xff00a725 }, { 0x419cd4, 0x00004042 },
+    { 0x419cd8, 0x001ffffe }, { 0x419cdc, 0x00004042 },
+    { 0x419ce0, 0x001ffffe }, { 0x419ce4, 0x10940000 },
+    { 0x419cf0, 0xff00a725 }, { 0x419f90, 0x00004042 },
+    { 0x419fa0, 0x10940000 }, { 0x419fa4, 0xff00a725 },
+    { 0x419fa8, 0x10940000 }, { 0x419fac, 0xff00a725 },
+    { 0x419fb0, 0x10940000 }, { 0x419fb4, 0xff00a725 },
+    { 0x419fb8, 0x10940000 }, { 0x419fbc, 0xff00a725 },
+    { 0x419fc0, 0x10940000 }, { 0x419fc4, 0xff00a725 },
+    { 0x419fc8, 0x10940000 }, { 0x419fcc, 0xff00a725 },
+    { 0x419fd0, 0x00004043 }, { 0x419fd4, 0x0003fffe },
+    { 0x419fd8, 0x00004045 }, { 0x419fdc, 0xfffffffe },
+    { 0x419fe0, 0x00004042 }, { 0x419fe4, 0x0000000e },
+    { 0x419fe8, 0x00004042 }, { 0x419ff0, 0x00004044 },
+    { 0x419ff4, 0x00003ffe }, { 0x419ff8, 0x00004042 },
+    { 0x419ffc, 0x0001fffe }, { 0x41a890, 0x0000007f },
+    { 0x41a894, 0x0003fffe }, { 0x41a898, 0x10140000 },
+    { 0x41a89c, 0xff00000a }, { 0x41a8b0, 0x0000007f },
+    { 0x41be00, 0x00000007 }, { 0x41be28, 0x00000042 },
+    { 0x41be2c, 0xfffffffe }, { 0x41be30, 0x10940000 },
+    { 0x41be34, 0xff00a725 }, { 0x41bed0, 0x00004044 },
+    { 0x41bed4, 0xfffffffe }, { 0x41bed8, 0x10240a00 },
+    { 0x41bee0, 0xff00000a }, { 0x41bfe8, 0x00004044 },
+    { 0x41bfec, 0xfffffffe }, { 0x41bff0, 0x10747c00 },
+    { 0x41bff4, 0xff00000a },
+};
+
 static const struct {
     uint32_t offset;
     uint32_t mask;
     bool pbdma;
 } gk20a_engine_config[] = {
     { 0x2140, UINT32_MAX, false }, /* FIFO_INTR_EN_0 */
+    { 0x2254, 0x1fffffff, false }, /* FIFO_BAR1_BASE: USERD pointer, valid */
     { 0x2528, UINT32_MAX, false }, /* FIFO_INTR_EN_1 */
     { 0x2a04, 0x3fffffff, false }, /* FIFO_FB_TIMEOUT */
     { 0x2a08, 0x80000000, false }, /* FIFO_PB_TIMEOUT detection enable */
@@ -57,7 +205,12 @@ struct GK20AState {
     uint32_t mc_enable_pb;
     uint32_t mc_elpg_enable;
     uint32_t mmu_page_size;
+    uint32_t mmu_invalidate_pdb;
+    uint32_t mmu_invalidate;
     uint32_t engine_config[ARRAY_SIZE(gk20a_engine_config)];
+    uint32_t clock_config[ARRAY_SIZE(gk20a_clock_config)];
+    uint32_t gr_gpfifo_ctl;
+    uint32_t gr_intr_enable;
     uint32_t pri_timeout;
     bool ring_started;
     uint32_t ring_sys_decode;
@@ -492,7 +645,7 @@ static void gk20a_pmu_cmdq(GK20AState *s, unsigned index)
 
 static bool gk20a_pmu_read(GK20AState *s, hwaddr offset, uint64_t *value)
 {
-    if (!s->experimental_pmu) {
+    if (!s->experimental_pmu && !s->experimental_engine_init) {
         return false;
     }
     switch (offset) {
@@ -511,7 +664,8 @@ static bool gk20a_pmu_read(GK20AState *s, hwaddr offset, uint64_t *value)
         *value = s->mc_intr_mask[(offset - 0x640) / 4];
         return true;
     }
-    if (offset < PMU_BASE || offset >= PMU_BASE + 0x1000 ||
+    if (!s->experimental_pmu ||
+        offset < PMU_BASE || offset >= PMU_BASE + 0x1000 ||
         !(s->mc_enable & GK20A_MC_ENABLE_PWR)) {
         return false;
     }
@@ -581,12 +735,15 @@ static bool gk20a_pmu_read(GK20AState *s, hwaddr offset, uint64_t *value)
 
 static bool gk20a_pmu_write(GK20AState *s, hwaddr offset, uint32_t value)
 {
-    if (!s->experimental_pmu) {
+    if (!s->experimental_pmu && !s->experimental_engine_init) {
         return false;
     }
     switch (offset) {
     case 0x140:
     case 0x144:
+        if (!s->experimental_pmu && value > 1) {
+            return false;
+        }
         s->mc_intr_en[(offset - 0x140) / 4] = value;
         gk20a_update_irq(s);
         return true;
@@ -596,7 +753,8 @@ static bool gk20a_pmu_write(GK20AState *s, hwaddr offset, uint32_t value)
         gk20a_update_irq(s);
         return true;
     }
-    if (offset < PMU_BASE || offset >= PMU_BASE + 0x1000 ||
+    if (!s->experimental_pmu ||
+        offset < PMU_BASE || offset >= PMU_BASE + 0x1000 ||
         !(s->mc_enable & GK20A_MC_ENABLE_PWR)) {
         return false;
     }
@@ -697,6 +855,14 @@ static bool gk20a_engine_accessible(GK20AState *s, hwaddr offset)
 static uint32_t *gk20a_config_register(GK20AState *s, hwaddr offset,
                                       uint32_t *mask)
 {
+    if (s->experimental_engine_init) {
+        for (unsigned i = 0; i < ARRAY_SIZE(gk20a_clock_config); i++) {
+            if (gk20a_clock_config[i].offset == offset) {
+                *mask = gk20a_clock_config[i].mask;
+                return &s->clock_config[i];
+            }
+        }
+    }
     if (gk20a_engine_accessible(s, offset)) {
         for (unsigned i = 0; i < ARRAY_SIZE(gk20a_engine_config); i++) {
             if (gk20a_engine_config[i].offset == offset) {
@@ -733,6 +899,14 @@ static MemTxResult gk20a_read(void *opaque, hwaddr offset, uint64_t *value,
         gk20a_pmu_read(s, offset, value)) {
         return MEMTX_OK;
     }
+    if (s->experimental_engine_init &&
+        offset >= 0x22700 && offset < 0x22800) {
+        unsigned index = (offset - 0x22700) / 4;
+
+        *value = index < ARRAY_SIZE(gk20a_device_info) ?
+            gk20a_device_info[index] : 0;
+        return MEMTX_OK;
+    }
     switch (offset) {
     case 0x0: /* MC_BOOT_0: GK20A (architecture E0 + implementation A), A1. */
         *value = 0x0ea000a1;
@@ -746,6 +920,16 @@ static MemTxResult gk20a_read(void *opaque, hwaddr offset, uint64_t *value,
     case 0x1704: /* PBUS_BAR1_BLOCK: instance pointer, target and mode. */
         if (s->experimental_engine_init) {
             *value = s->bar1_block;
+            return MEMTX_OK;
+        }
+        break;
+    case 0x400100: /* GR_INTR: no accepted GR work or interrupt sources. */
+    case 0x40013c: /* GR_INTR_EN */
+    case 0x400500: /* GR_GPFIFO_CTL */
+        if (s->experimental_engine_init &&
+            (s->mc_enable & GK20A_MC_ENABLE_PGRAPH)) {
+            *value = offset == 0x400500 ? s->gr_gpfifo_ctl :
+                     offset == 0x40013c ? s->gr_intr_enable : 0;
             return MEMTX_OK;
         }
         break;
@@ -785,16 +969,17 @@ static MemTxResult gk20a_read(void *opaque, hwaddr offset, uint64_t *value,
             return MEMTX_OK;
         }
         break;
-    case 0x100c80: /* FB_MMU_CTRL: VM page size only; no PRI FIFO model. */
+    case 0x100c80: /* FB_MMU_CTRL: uncached walks leave the PRI FIFO empty. */
         if (s->experimental_engine_init && (s->mc_enable & 0x100000)) {
-            *value = s->mmu_page_size;
-            if (s->experimental_permissive) {
-                /*
-                 * hw_fb_gk20a.h: PRI_FIFO_EMPTY (bit 15) and PRI_FIFO_SPACE
-                 * (23:16).  Invalidates complete at once: no TLB is modelled.
-                 */
-                *value |= (1U << 15) | (0x10U << 16);
-            }
+            *value = s->mmu_page_size | BIT(15) | (0x10U << 16);
+            return MEMTX_OK;
+        }
+        break;
+    case 0x100cb8: /* FB_MMU_INVALIDATE_PDB */
+    case 0x100cbc: /* FB_MMU_INVALIDATE */
+        if (s->experimental_engine_init && (s->mc_enable & 0x100000)) {
+            *value = offset == 0x100cb8 ?
+                s->mmu_invalidate_pdb : s->mmu_invalidate;
             return MEMTX_OK;
         }
         break;
@@ -925,8 +1110,12 @@ static MemTxResult gk20a_write(void *opaque, hwaddr offset, uint64_t value,
         }
         if (!(value & 0x100000)) {
             s->mmu_page_size = 0;
+            s->mmu_invalidate_pdb = 0;
+            s->mmu_invalidate = 0;
         }
         if (!(value & GK20A_MC_ENABLE_PGRAPH)) {
+            s->gr_gpfifo_ctl = 0;
+            s->gr_intr_enable = 0;
             gk20a_ctxsw_reset(s);
         }
         if (!(value & GK20A_MC_ENABLE_PWR)) {
@@ -952,8 +1141,29 @@ static MemTxResult gk20a_write(void *opaque, hwaddr offset, uint64_t value,
         return MEMTX_OK;
     case 0x100c80:
         if (s->experimental_engine_init && (s->mc_enable & 0x100000) &&
-            !(value & ~1U)) {
-            s->mmu_page_size = value;
+            !(value & ~0x00ff8001U)) {
+            /* Ignore read-only FIFO status on driver read-modify-write. */
+            s->mmu_page_size = value & 1;
+            return MEMTX_OK;
+        }
+        break;
+    case 0x100cb8:
+        if (s->experimental_engine_init && (s->mc_enable & 0x100000) &&
+            ((value & 15) == 0 || (value & 15) == 2)) {
+            s->mmu_invalidate_pdb = value;
+            return MEMTX_OK;
+        }
+        break;
+    case 0x100cbc:
+        if (s->experimental_engine_init && (s->mc_enable & 0x100000) &&
+            !(value & ~0x80000003U) &&
+            (!(value & BIT(31)) || (value & BIT(0)))) {
+            /*
+             * Only whole-address-space invalidation is supported. BAR1 walks
+             * guest tables on every access, with no cached translations or
+             * in-flight GPU work, so these requests complete synchronously.
+             */
+            s->mmu_invalidate = value & ~BIT(31);
             return MEMTX_OK;
         }
         break;
@@ -977,6 +1187,20 @@ static MemTxResult gk20a_write(void *opaque, hwaddr offset, uint64_t value,
             break;
         }
         s->pri_timeout = value;
+        return MEMTX_OK;
+    case 0x400100: /* GR_INTR: acknowledge only; no fabricated events. */
+    case 0x40013c: /* GR_INTR_EN */
+    case 0x400500: /* GR_GPFIFO_CTL: access and semaphore access. */
+        if (!s->experimental_engine_init ||
+            !(s->mc_enable & GK20A_MC_ENABLE_PGRAPH) ||
+            (offset == 0x400500 && (value & ~0x10001U))) {
+            break;
+        }
+        if (offset == 0x400500) {
+            s->gr_gpfifo_ctl = value;
+        } else if (offset == 0x40013c) {
+            s->gr_intr_enable = value;
+        }
         return MEMTX_OK;
     case 0x12004c:
         if (!(s->mc_enable & 0x20)) {
@@ -1012,12 +1236,6 @@ static MemTxResult gk20a_write(void *opaque, hwaddr offset, uint64_t value,
 }
 
 /*
- * BAR1 aperture.  No GPU MMU translation is modelled; without
- * experimental-permissive every access is a logged bus error, as before
- * the aperture existed.  Permissive mode reads zero and drops writes so the
- * original driver's BAR1 coherence test fails cleanly instead of faulting.
- */
-/*
  * Fermi/Kepler GMMU walk (public layout, as used by nouveau gf100 VMM):
  *   PBUS_BAR1_BLOCK[27:0]  instance block >> 12, bit 31 virtual mode
  *   instance +0x200/0x204  page directory base (bits 31:12 / 39:32)
@@ -1049,46 +1267,70 @@ static MemTxResult gk20a_mem_rw(GK20AState *s, uint64_t addr, void *buf,
     return address_space_rw(as, addr, MEMTXATTRS_UNSPECIFIED, buf, len, write);
 }
 
-static uint32_t gk20a_ldl(GK20AState *s, uint64_t addr)
+static bool gk20a_ldl(GK20AState *s, uint64_t addr, uint32_t *value)
 {
-    uint32_t value = 0;
+    uint32_t data;
 
-    gk20a_mem_rw(s, addr, &value, 4, false);
-    return le32_to_cpu(value);
+    if (gk20a_mem_rw(s, addr, &data, sizeof(data), false) != MEMTX_OK) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "gk20a: page-table read failed at 0x%" PRIx64 "\n", addr);
+        return false;
+    }
+    *value = le32_to_cpu(data);
+    return true;
 }
 
-static bool gk20a_bar1_translate(GK20AState *s, hwaddr va, hwaddr *pa)
+static bool gk20a_bar1_translate(GK20AState *s, hwaddr va, bool write,
+                                hwaddr *pa)
 {
     unsigned big_shift = (s->mmu_page_size & 1) ? 16 : 17;
     unsigned pde_shift = big_shift + 10;
-    hwaddr inst, pdb, pt;
-    uint32_t lo, hi, pte;
+    hwaddr inst, pdb;
+    uint32_t lo, hi;
 
     if (!(s->bar1_block & 0x80000000U)) {
         return false;
     }
     inst = (hwaddr)(s->bar1_block & 0x0fffffffU) << 12;
-    lo = gk20a_ldl(s, inst + 0x200);
-    hi = gk20a_ldl(s, inst + 0x204);
-    pdb = ((hwaddr)(hi & 0xff) << 32) | (lo & 0xfffff000U);
-    lo = gk20a_ldl(s, pdb + (va >> pde_shift) * 8);
-    hi = gk20a_ldl(s, pdb + (va >> pde_shift) * 8 + 4);
-    if (hi & 3) {
-        pt = (hwaddr)(hi & 0xfffffff0U) << 8;
-        pte = gk20a_ldl(s, pt + ((va & ((1ULL << pde_shift) - 1)) >> 12) * 8);
-        if (pte & 1) {
-            *pa = ((hwaddr)(pte & 0xfffffff0U) << 8) | (va & 0xfff);
-            return true;
-        }
+    if (!gk20a_ldl(s, inst + 0x200, &lo) ||
+        !gk20a_ldl(s, inst + 0x204, &hi)) {
+        return false;
     }
-    if (lo & 3) {
-        pt = (hwaddr)(lo & 0xfffffff0U) << 8;
-        pte = gk20a_ldl(s, pt + ((va & ((1ULL << pde_shift) - 1)) >> big_shift) * 8);
-        if (pte & 1) {
-            *pa = ((hwaddr)(pte & 0xfffffff0U) << 8) |
-                  (va & ((1ULL << big_shift) - 1));
-            return true;
+    pdb = ((hwaddr)(hi & 0xff) << 32) | (lo & 0xfffff000U);
+    if (!gk20a_ldl(s, pdb + (va >> pde_shift) * 8, &lo) ||
+        !gk20a_ldl(s, pdb + (va >> pde_shift) * 8 + 4, &hi)) {
+        return false;
+    }
+    for (unsigned big = 0; big < 2; big++) {
+        unsigned shift = big ? big_shift : 12;
+        uint32_t entry = big ? lo : hi;
+        uint32_t pte, flags;
+        hwaddr pt, pte_addr;
+
+        if (!(entry & 3)) {
+            continue;
         }
+        pt = (hwaddr)(entry & 0xfffffff0U) << 8;
+        pte_addr = pt + ((va & ((1ULL << pde_shift) - 1)) >> shift) * 8;
+        if (!gk20a_ldl(s, pte_addr, &pte)) {
+            return false;
+        }
+        if (!(pte & 1)) {
+            continue;
+        }
+        if (!gk20a_ldl(s, pte_addr + 4, &flags)) {
+            return false;
+        }
+        if ((flags & 0x00000ff0U) ||
+            (write ? ((pte & 4) || (flags & BIT(31))) : (flags & BIT(30)))) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "gk20a: BAR1 unsupported kind or denied %s at 0x%"
+                          HWADDR_PRIx "\n", write ? "write" : "read", va);
+            return false;
+        }
+        *pa = ((hwaddr)(pte & 0xfffffff0U) << 8) |
+              (va & ((1ULL << shift) - 1));
+        return true;
     }
     qemu_log_mask(LOG_GUEST_ERROR, "gk20a: BAR1 0x%" HWADDR_PRIx
                   " unmapped (block 0x%08x pdb 0x%" HWADDR_PRIx
@@ -1102,10 +1344,19 @@ static MemTxResult gk20a_bar1_read(void *opaque, hwaddr offset,
 {
     GK20AState *s = opaque;
     hwaddr pa;
+    uint8_t data[8];
+    MemTxResult result;
 
-    if (s->experimental_permissive && gk20a_bar1_translate(s, offset, &pa)) {
-        *value = 0;
-        return gk20a_mem_rw(s, pa, value, size, false);
+    if (s->reset_asserted) {
+        qemu_log_mask(LOG_GUEST_ERROR, "gk20a: BAR1 read during reset/clamp\n");
+        return MEMTX_ERROR;
+    }
+    if (((s->experimental_engine_init && (s->mc_enable & 0x100000)) ||
+         s->experimental_permissive) &&
+        gk20a_bar1_translate(s, offset, false, &pa)) {
+        result = gk20a_mem_rw(s, pa, data, size, false);
+        *value = result == MEMTX_OK ? ldn_le_p(data, size) : 0;
+        return result;
     }
     qemu_log_mask(LOG_UNIMP, "gk20a: BAR1 read at 0x%" HWADDR_PRIx "%s\n",
                   offset, s->experimental_permissive ? " (permissive: 0)" : "");
@@ -1119,9 +1370,18 @@ static MemTxResult gk20a_bar1_write(void *opaque, hwaddr offset,
 {
     GK20AState *s = opaque;
     hwaddr pa;
+    uint8_t data[8];
 
-    if (s->experimental_permissive && gk20a_bar1_translate(s, offset, &pa)) {
-        return gk20a_mem_rw(s, pa, &value, size, true);
+    if (s->reset_asserted) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "gk20a: BAR1 write during reset/clamp\n");
+        return MEMTX_ERROR;
+    }
+    if (((s->experimental_engine_init && (s->mc_enable & 0x100000)) ||
+         s->experimental_permissive) &&
+        gk20a_bar1_translate(s, offset, true, &pa)) {
+        stn_le_p(data, size, value);
+        return gk20a_mem_rw(s, pa, data, size, true);
     }
     qemu_log_mask(LOG_UNIMP, "gk20a: BAR1 write at 0x%" HWADDR_PRIx
                   " value 0x%" PRIx64 "%s\n", offset, value,
@@ -1160,6 +1420,11 @@ static void gk20a_reset(DeviceState *dev)
     s->mc_enable_pb = 0;
     s->mc_elpg_enable = 0;
     s->mmu_page_size = 0;
+    s->mmu_invalidate_pdb = 0;
+    s->mmu_invalidate = 0;
+    memset(s->clock_config, 0, sizeof(s->clock_config));
+    s->gr_gpfifo_ctl = 0;
+    s->gr_intr_enable = 0;
     gk20a_engine_reset(s, false);
     s->pri_timeout = 0;
     gk20a_ring_reset(s);

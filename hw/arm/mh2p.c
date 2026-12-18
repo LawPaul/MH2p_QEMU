@@ -232,6 +232,12 @@ typedef struct MH2PDisplayIOMMU {
     unsigned window;
 } MH2PDisplayIOMMU;
 
+typedef struct MH2PAudioMux {
+    uint32_t registers[0x2c / 4];
+    uint32_t ram[256];
+    uint8_t address;
+} MH2PAudioMux;
+
 struct MH2PMachineState {
     MachineState parent;
     ARMCPU *cpu;
@@ -303,6 +309,30 @@ struct MH2PMachineState {
     uint32_t pll_e_aux;
     bool pll_e_hw_enabled;
     uint32_t ahb_mem;
+    uint32_t apbdma_general;
+    uint32_t apbdma_irq_mask;
+    uint32_t apbdma_channels[32][0x28 / 4];
+    bool apbdma_eoc[32];
+    bool apbdma_rx_armed[32];
+    uint32_t apbdma_rx_count[32];
+    uint32_t apbif_control[10];
+    uint32_t apbif_cif[10][2];
+    uint32_t apbif_tx_word[10];
+    bool apbif_tx_valid[10];
+    uint32_t apbif_tx_dma_next[10];
+    uint32_t apbif_tx_dma_remaining[10];
+    uint8_t apbif_tx_dma_channel[10];
+    bool apbif_tx_dma_deferred[10];
+    uint32_t apbif_tx_dma_deferred_address[10];
+    uint32_t apbif_tx_dma_deferred_count[10];
+    uint32_t apbif_i2s_irq_mask;
+    uint32_t axbar_routes[41][2];
+    uint32_t i2s_registers[5][0x68 / 4];
+    MH2PAudioMux audio_mux[2][2]; /* AMX, ADX; two instances each */
+    uint32_t afc_registers[6][0x54 / 4];
+    uint32_t dam_registers[3][0x100 / 4];
+    uint32_t dam_ram[3][64];
+    uint8_t dam_ram_address[3];
     uint32_t pmc_control;
     uint32_t pmc_sec_disable2;
     uint32_t pmc_usb_ao;            /* PMC_USB_AO: USB VBUS/ID wake pad control */
@@ -565,8 +595,86 @@ static uint64_t mh2p_display_parent_hz(MH2PMachineState *s, unsigned parent)
     return 12000000ULL * n / (m * divisor);
 }
 
+static void mh2p_reset_apbif(MH2PMachineState *s)
+{
+    memset(s->apbif_control, 0, sizeof(s->apbif_control));
+    memset(s->apbif_tx_valid, 0, sizeof(s->apbif_tx_valid));
+    memset(s->apbif_tx_dma_remaining, 0,
+           sizeof(s->apbif_tx_dma_remaining));
+    memset(s->apbif_tx_dma_deferred, 0,
+           sizeof(s->apbif_tx_dma_deferred));
+    s->apbif_i2s_irq_mask = 0x7fff03ff;
+    for (unsigned i = 0; i < ARRAY_SIZE(s->apbif_cif); i++) {
+        s->apbif_cif[i][0] = 0x1100;
+        s->apbif_cif[i][1] = 0x1104;
+    }
+}
+
+static void mh2p_reset_i2s(MH2PMachineState *s, unsigned channel)
+{
+    memset(s->i2s_registers[channel], 0, sizeof(s->i2s_registers[channel]));
+    s->i2s_registers[channel][0x04 / 4] = 0x1f;
+    s->i2s_registers[channel][0x14 / 4] = 0x1104;
+    s->i2s_registers[channel][0x18 / 4] = 0x1100;
+    s->i2s_registers[channel][0x1c / 4] = 0x80000000;
+    s->i2s_registers[channel][0x20 / 4] = 0x8000;
+}
+
+static void mh2p_reset_audio_mux(MH2PMachineState *s, unsigned type,
+                                  unsigned channel)
+{
+    memset(&s->audio_mux[type][channel], 0,
+           sizeof(s->audio_mux[type][channel]));
+    for (unsigned i = 0x18 / 4; i <= 0x28 / 4; i++) {
+        s->audio_mux[type][channel].registers[i] =
+            (i == 0x18 / 4) == (type == 1) ? 0x1104 : 0x1100;
+    }
+}
+
+static void mh2p_reset_dam(MH2PMachineState *s, unsigned channel)
+{
+    memset(s->dam_registers[channel], 0, sizeof(s->dam_registers[channel]));
+    memset(s->dam_ram[channel], 0, sizeof(s->dam_ram[channel]));
+    s->dam_ram_address[channel] = 0;
+    s->dam_registers[channel][0x0c / 4] = 0x1100;
+    s->dam_registers[channel][0x1c / 4] = 0x1104;
+    s->dam_registers[channel][0x2c / 4] = 0x1104;
+}
+
+static const unsigned mh2p_i2s_reset_ids[] = { 30, 11, 18, 101, 102 };
+
+static bool mh2p_i2s_in_reset(MH2PMachineState *s, unsigned channel)
+{
+    unsigned id = mh2p_i2s_reset_ids[channel];
+
+    return !!(s->clock_gates[id < 32 ? 0 : 6] & BIT(id % 32));
+}
+
 static void mh2p_update_peripheral_resets(MH2PMachineState *s)
 {
+    if (s->clock_gates[1] & BIT(2)) {
+        for (unsigned i = 0; i < ARRAY_SIZE(s->apbdma_eoc); i++) {
+            qemu_set_irq(s->legacy_irq[i < 16 ? 104 + i : 112 + i], 0);
+        }
+        s->apbdma_general = 0;
+        s->apbdma_irq_mask = 0;
+        memset(s->apbdma_channels, 0, sizeof(s->apbdma_channels));
+        memset(s->apbdma_eoc, 0, sizeof(s->apbdma_eoc));
+        memset(s->apbdma_rx_armed, 0, sizeof(s->apbdma_rx_armed));
+        memset(s->apbdma_rx_count, 0, sizeof(s->apbdma_rx_count));
+        memset(s->apbif_tx_dma_remaining, 0,
+               sizeof(s->apbif_tx_dma_remaining));
+        memset(s->apbif_tx_dma_deferred, 0,
+               sizeof(s->apbif_tx_dma_deferred));
+    }
+    if (s->clock_gates[6] & BIT(11)) {
+        mh2p_reset_apbif(s);
+    }
+    for (unsigned i = 0; i < ARRAY_SIZE(mh2p_i2s_reset_ids); i++) {
+        if (mh2p_i2s_in_reset(s, i)) {
+            mh2p_reset_i2s(s, i);
+        }
+    }
     for (unsigned i = 0; i < ARRAY_SIZE(mh2p_pcie_registers); i++) {
         if ((s->clock_gates[2] & BIT(8)) ||
             !(s->powergate_status & BIT(3)) ||
@@ -872,12 +980,390 @@ static unsigned mh2p_sd_index(hwaddr offset)
     }
 }
 
+static int mh2p_apbif_channel_index(hwaddr offset)
+{
+    if (offset >= 0x10300000 && offset < 0x10300080) {
+        return (offset - 0x10300000) / 0x20;
+    }
+    if (offset >= 0x10300200 && offset < 0x103002c0) {
+        return 4 + (offset - 0x10300200) / 0x20;
+    }
+    return -1;
+}
+
+static int mh2p_i2s_channel_index(hwaddr offset)
+{
+    if (offset >= 0x10301000 && offset < 0x10301500) {
+        return (offset - 0x10301000) / 0x100;
+    }
+    return -1;
+}
+
+static bool mh2p_audio_mux_decode(hwaddr offset, unsigned size,
+                                   unsigned *type, unsigned *channel,
+                                   unsigned *reg)
+{
+    if (offset >= 0x10303000 && offset < 0x10303200) {
+        *type = 0;
+    } else if (offset >= 0x10303800 && offset < 0x10303a00) {
+        *type = 1;
+    } else {
+        return false;
+    }
+    *channel = (offset >> 8) & 1;
+    *reg = offset & 0xff;
+    return *reg < 0x2c && !(offset & 3) && size == 4;
+}
+
+static uint32_t mh2p_audio_mux_read(MH2PAudioMux *mux, unsigned reg)
+{
+    if (reg == 0x14 && !(mux->registers[0x10 / 4] & BIT(14))) {
+        uint32_t value = mux->ram[mux->address];
+
+        if (mux->registers[0x10 / 4] & BIT(12)) {
+            mux->address++;
+            mux->registers[0x10 / 4] =
+                (mux->registers[0x10 / 4] & ~0xff) | mux->address;
+        }
+        return value;
+    }
+    return mux->registers[reg / 4];
+}
+
+static MemTxResult mh2p_audio_mux_write(MH2PAudioMux *mux, unsigned type,
+                                        unsigned channel, unsigned reg,
+                                        uint32_t value)
+{
+    uint32_t mask;
+
+    switch (reg) {
+    case 0x00:
+        mask = BIT(30) | (type == 0 ? 0xf00 : 0);
+        break;
+    case 0x04:
+        if ((value & 0x0f) && !(mux->registers[reg / 4] & 0x0f)) {
+            qemu_log_mask(LOG_UNIMP, "mh2p: %s%u audio %s enabled "
+                          "without sample transport\n",
+                          type ? "ADX" : "AMX", channel,
+                          type ? "output" : "input");
+        }
+        mask = 0x0f0f;
+        break;
+    case 0x08: case 0x0c: case 0x14:
+        mask = UINT32_MAX;
+        break;
+    case 0x10:
+        mux->address = value & 0xff;
+        if (value & BIT(13)) {
+            mux->address = 0;
+        }
+        mask = BIT(14) | BIT(12) | 0xff;
+        break;
+    case 0x18:
+        mask = 0x3fff77fb;
+        break;
+    case 0x1c: case 0x20: case 0x24: case 0x28:
+        mask = 0x3fff77fb;
+        break;
+    default:
+        return MEMTX_DECODE_ERROR;
+    }
+    mux->registers[reg / 4] =
+        (value & mask) | (reg == 0x18 && type == 1 ? BIT(2) : 0) |
+        (reg >= 0x1c && type == 0 ? BIT(2) : 0);
+    if (reg == 0x10) {
+        mux->registers[reg / 4] =
+            (mux->registers[reg / 4] & ~0xff) | mux->address;
+    }
+    if (reg == 0x14 && (mux->registers[0x10 / 4] & BIT(14))) {
+        mux->ram[mux->address] = value;
+        if (mux->registers[0x10 / 4] & BIT(12)) {
+            mux->address++;
+            mux->registers[0x10 / 4] =
+                (mux->registers[0x10 / 4] & ~0xff) | mux->address;
+        }
+    }
+    return MEMTX_OK;
+}
+
+static bool mh2p_afc_register_valid(unsigned reg)
+{
+    return !(reg & 3) &&
+           (reg == 0 || reg == 0x04 || reg == 0x08 || reg == 0x0c ||
+           reg == 0x10 || reg == 0x14 || reg == 0x18 ||
+           (reg >= 0x28 && reg <= 0x48) || reg == 0x50);
+}
+
+static bool mh2p_dam_register_valid(unsigned reg)
+{
+    return reg == 0 || reg == 0x0c || reg == 0x10 ||
+           reg == 0x14 || reg == 0x1c || reg == 0x20 ||
+           reg == 0x24 || reg == 0x2c || reg == 0xf0 || reg == 0xf4 ||
+           reg == 0xf8 || reg == 0xfc;
+}
+
+static bool mh2p_axbar_route_decode(hwaddr offset, unsigned size,
+                                    unsigned *port, unsigned *bank)
+{
+    if (size != 4 || (offset & 3)) {
+        return false;
+    }
+    if (offset >= 0x10300800 && offset < 0x103008a4) {
+        *bank = 0;
+        *port = (offset - 0x10300800) / 4;
+        return true;
+    }
+    if (offset >= 0x10300a00 && offset < 0x10300aa4) {
+        *bank = 1;
+        *port = (offset - 0x10300a00) / 4;
+        return true;
+    }
+    return false;
+}
+
+static bool mh2p_apbdma_channel_decode(hwaddr offset, unsigned size,
+                                       unsigned *channel, unsigned *reg)
+{
+    if (offset < 0x21000 || offset >= 0x21800 || size != 4 ||
+        (offset & 3)) {
+        return false;
+    }
+    *channel = (offset - 0x21000) / 0x40;
+    *reg = offset & 0x3f;
+    return *reg == 0 || *reg == 4 || *reg == 8 || *reg == 0xc ||
+           (*reg >= 0x10 && *reg <= 0x24);
+}
+
+static bool mh2p_apbdma_apbif_rx_fifo(uint32_t address)
+{
+    hwaddr offset = (hwaddr)address - 0x60000000;
+
+    return mh2p_apbif_channel_index(offset) >= 0 &&
+           (offset & 0x1f) == 0x10;
+}
+
+static int mh2p_apbdma_apbif_tx_fifo(uint32_t address)
+{
+    hwaddr offset = (hwaddr)address - 0x60000000;
+    int channel = mh2p_apbif_channel_index(offset);
+
+    return channel >= 0 && (offset & 0x1f) == 0x0c ? channel : -1;
+}
+
+static int mh2p_apbdma_pending_tx_fifo(MH2PMachineState *s, unsigned dma)
+{
+    for (unsigned fifo = 0; fifo < ARRAY_SIZE(s->apbif_control); fifo++) {
+        if (s->apbif_tx_dma_channel[fifo] == dma &&
+            (s->apbif_tx_dma_remaining[fifo] ||
+             s->apbif_tx_dma_deferred[fifo])) {
+            return fifo;
+        }
+    }
+    return -1;
+}
+
+static MemTxResult mh2p_apbdma_stage_tx(MH2PMachineState *s,
+                                        unsigned fifo, uint32_t address)
+{
+    uint8_t bytes[4];
+    MemTxResult result = address_space_read(&address_space_memory, address,
+                                            MEMTXATTRS_UNSPECIFIED, bytes, 4);
+
+    if (result != MEMTX_OK) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "mh2p: APB DMA channel %u memory read failed at "
+                      "0x%08x\n", s->apbif_tx_dma_channel[fifo], address);
+        return result;
+    }
+    s->apbif_tx_word[fifo] = ldl_le_p(bytes);
+    s->apbif_tx_valid[fifo] = true;
+    s->apbdma_channels[s->apbif_tx_dma_channel[fifo]][0x08 / 4] += 4;
+    return MEMTX_OK;
+}
+
+static void mh2p_apbdma_update_irq(MH2PMachineState *s, unsigned channel)
+{
+    unsigned line = channel < 16 ? 104 + channel : 112 + channel;
+
+    qemu_set_irq(s->legacy_irq[line],
+                 s->apbdma_eoc[channel] &&
+                 (s->apbdma_irq_mask & BIT(channel)) &&
+                 (s->apbdma_channels[channel][0] & BIT(30)));
+}
+
+static MemTxResult mh2p_apbdma_refill_tx(MH2PMachineState *s, unsigned fifo)
+{
+    unsigned dma = s->apbif_tx_dma_channel[fifo];
+    uint32_t address;
+    MemTxResult result;
+
+    if (s->apbif_tx_valid[fifo] ||
+        !(s->apbdma_general & BIT(31)) ||
+        !(s->apbif_control[fifo] & BIT(31)) ||
+        !(s->apbdma_channels[dma][0] & BIT(31)) ||
+        (s->apbdma_channels[dma][0x0c / 4] & BIT(31))) {
+        return MEMTX_OK;
+    }
+    if (s->apbif_tx_dma_remaining[fifo]) {
+        address = s->apbif_tx_dma_next[fifo];
+    } else if (s->apbif_tx_dma_deferred[fifo]) {
+        address = s->apbif_tx_dma_deferred_address[fifo];
+    } else {
+        return MEMTX_OK;
+    }
+    result = mh2p_apbdma_stage_tx(s, fifo, address);
+    if (result != MEMTX_OK) {
+        return result;
+    }
+    s->apbif_tx_dma_next[fifo] = address + 4;
+    if (s->apbif_tx_dma_deferred[fifo]) {
+        s->apbif_tx_dma_remaining[fifo] =
+            s->apbif_tx_dma_deferred_count[fifo];
+        s->apbif_tx_dma_deferred[fifo] = false;
+    } else {
+        s->apbif_tx_dma_remaining[fifo] -= 4;
+    }
+    if (!s->apbif_tx_dma_remaining[fifo]) {
+        s->apbdma_eoc[dma] = true;
+        mh2p_apbdma_update_irq(s, dma);
+    }
+    return MEMTX_OK;
+}
+
 static MemTxResult mh2p_boot_read_register(void *opaque, hwaddr offset,
                                            uint64_t *value, unsigned size,
                                            MemTxAttrs attrs)
 {
     MH2PMachineState *s = opaque;
+    int apbif_channel = mh2p_apbif_channel_index(offset);
+    int i2s_channel = mh2p_i2s_channel_index(offset);
+    unsigned mux_type, mux_channel, mux_reg;
 
+    if (mh2p_apbdma_channel_decode(offset, size, &mux_channel, &mux_reg)) {
+        if (mux_reg == 4 || mux_reg == 0x24) {
+            int tx_channel = mh2p_apbdma_pending_tx_fifo(s, mux_channel);
+            uint32_t count = 0;
+            bool busy = false;
+
+            if (tx_channel >= 0 &&
+                s->apbif_tx_dma_channel[tx_channel] == mux_channel &&
+                (s->apbdma_channels[mux_channel][0] & BIT(31))) {
+                if (s->apbif_tx_dma_deferred[tx_channel]) {
+                    count = s->apbif_tx_dma_deferred_count[tx_channel];
+                } else if (s->apbif_tx_dma_remaining[tx_channel]) {
+                    count = s->apbif_tx_dma_remaining[tx_channel] - 4;
+                }
+                busy = s->apbif_tx_dma_remaining[tx_channel] ||
+                       s->apbif_tx_dma_deferred[tx_channel];
+            } else if (s->apbdma_rx_armed[mux_channel]) {
+                count = s->apbdma_rx_count[mux_channel];
+                busy = true;
+            }
+            *value = mux_reg == 0x24 ? count :
+                     (busy ? BIT(31) : 0) |
+                     (s->apbdma_eoc[mux_channel] ? BIT(30) : 0);
+        } else {
+            *value = s->apbdma_channels[mux_channel][mux_reg / 4];
+        }
+        return MEMTX_OK;
+    }
+    if (mh2p_axbar_route_decode(offset, size, &mux_channel, &mux_reg)) {
+        *value = s->axbar_routes[mux_channel][mux_reg];
+        return MEMTX_OK;
+    }
+    if (offset == 0x103000b0) {
+        *value = s->apbif_i2s_irq_mask;
+        return MEMTX_OK;
+    }
+    if (offset == 0x1030008c) {
+        *value = 0;
+        for (unsigned i = 0; i < ARRAY_SIZE(s->i2s_registers); i++) {
+            if (!mh2p_i2s_in_reset(s, i)) {
+                *value |= !!(s->i2s_registers[i][0] & BIT(31)) << (10 + i * 2);
+                *value |= !!(s->i2s_registers[i][0] & BIT(30)) << (11 + i * 2);
+            }
+        }
+        return MEMTX_OK;
+    }
+    if (offset == 0x10300090 || offset == 0x10300098 ||
+        offset == 0x103000a0) {
+        unsigned channel = (offset - 0x10300090) / 8;
+
+        *value = 0x83;
+        *value |= !!(s->dam_registers[channel][0] & BIT(0)) << 26;
+        *value |= !!(s->dam_registers[channel][0x20 / 4] & BIT(0)) << 25;
+        *value |= !!(s->dam_registers[channel][0x10 / 4] & BIT(0)) << 24;
+        return MEMTX_OK;
+    }
+    if (mh2p_audio_mux_decode(offset, size, &mux_type, &mux_channel,
+                              &mux_reg)) {
+        *value = mh2p_audio_mux_read(&s->audio_mux[mux_type][mux_channel],
+                                     mux_reg);
+        return MEMTX_OK;
+    }
+    if (offset >= 0x10307000 && offset < 0x10307600 && size == 4 &&
+        mh2p_afc_register_valid(offset & 0xff)) {
+        *value = s->afc_registers[(offset - 0x10307000) / 0x100]
+                                  [(offset & 0xff) / 4];
+        return MEMTX_OK;
+    }
+    if (offset >= 0x10302000 && offset < 0x10302600 && size == 4 &&
+        mh2p_dam_register_valid(offset & 0x1ff)) {
+        unsigned channel = (offset - 0x10302000) / 0x200;
+        unsigned reg = offset & 0x1ff;
+
+        if (reg == 0xfc && !(s->dam_registers[channel][0xf8 / 4] & BIT(14))) {
+            *value = s->dam_ram[channel][s->dam_ram_address[channel]];
+            if (s->dam_registers[channel][0xf8 / 4] & BIT(12)) {
+                s->dam_ram_address[channel] =
+                    (s->dam_ram_address[channel] + 1) & 0x3f;
+                s->dam_registers[channel][0xf8 / 4] =
+                    (s->dam_registers[channel][0xf8 / 4] & ~0x3f) |
+                    s->dam_ram_address[channel];
+            }
+        } else {
+            *value = s->dam_registers[channel][reg / 4];
+        }
+        return MEMTX_OK;
+    }
+    if (i2s_channel >= 0) {
+        switch (offset & 0xff) {
+        case 0x00: case 0x04: case 0x08: case 0x0c:
+        case 0x10: case 0x14: case 0x18: case 0x1c:
+        case 0x20: case 0x24: case 0x28: case 0x2c:
+        case 0x30: case 0x64:
+            *value = s->i2s_registers[i2s_channel][(offset & 0xff) / 4];
+            return MEMTX_OK;
+        }
+    }
+    if (apbif_channel >= 0) {
+        switch (offset & 0x1f) {
+        case 0x00:
+            *value = s->apbif_control[apbif_channel];
+            return MEMTX_OK;
+        case 0x04:
+            *value = 0;
+            return MEMTX_OK;
+        case 0x08:
+            *value = (!s->apbif_tx_valid[apbif_channel] << 24) |
+                     (s->apbif_tx_valid[apbif_channel] << 1);
+            return MEMTX_OK;
+        case 0x0c:
+            if (!s->apbif_tx_valid[apbif_channel]) {
+                qemu_log_mask(LOG_GUEST_ERROR,
+                              "mh2p: APBIF channel %d TX FIFO underflow\n",
+                              apbif_channel);
+                return MEMTX_ERROR;
+            }
+            *value = s->apbif_tx_word[apbif_channel];
+            s->apbif_tx_valid[apbif_channel] = false;
+            return mh2p_apbdma_refill_tx(s, apbif_channel);
+        case 0x14:
+        case 0x18:
+            *value = s->apbif_cif[apbif_channel][(offset & 0x1f) == 0x18];
+            return MEMTX_OK;
+        }
+    }
     if (offset >= 0x1000e700 && offset < 0x1000e740 && size == 4) {
         unsigned index = (offset - 0x1000e700) / 4;
 
@@ -999,6 +1485,12 @@ static MemTxResult mh2p_boot_read_register(void *opaque, hwaddr offset,
         return MEMTX_OK;
     case 0x7000f40c: /* AHB_GIZMO_AHB_MEM arbitration configuration */
         *value = s->ahb_mem;
+        return MEMTX_OK;
+    case 0x60020000: /* APB DMA global enable */
+        *value = s->apbdma_general;
+        return MEMTX_OK;
+    case 0x6002001c: /* APB DMA channel interrupt mask */
+        *value = s->apbdma_irq_mask;
         return MEMTX_OK;
     case 0x7000e400: /* PMC_CNTRL: external INTR polarity configuration */
         *value = s->pmc_control;
@@ -1376,7 +1868,304 @@ static MemTxResult mh2p_boot_write_register(void *opaque, hwaddr offset,
                                            MemTxAttrs attrs)
 {
     MH2PMachineState *s = opaque;
+    int apbif_channel = mh2p_apbif_channel_index(offset);
+    int i2s_channel = mh2p_i2s_channel_index(offset);
+    unsigned mux_type, mux_channel, mux_reg;
 
+    if (mh2p_apbdma_channel_decode(offset, size, &mux_channel, &mux_reg)) {
+        if (s->clock_gates[1] & BIT(2)) {
+            return MEMTX_OK;
+        }
+        if (mux_reg == 8 || mux_reg == 0x24) {
+            return MEMTX_OK;
+        }
+        if (mux_reg == 4) {
+            if (value & BIT(30)) {
+                s->apbdma_eoc[mux_channel] = false;
+                mh2p_apbdma_update_irq(s, mux_channel);
+            }
+            return MEMTX_OK;
+        }
+        if (mux_reg == 0 && !(value & BIT(31))) {
+            int tx_channel = mh2p_apbdma_pending_tx_fifo(s, mux_channel);
+
+            s->apbdma_rx_armed[mux_channel] = false;
+            if (tx_channel >= 0 &&
+                s->apbif_tx_dma_channel[tx_channel] == mux_channel) {
+                s->apbif_tx_dma_remaining[tx_channel] = 0;
+                s->apbif_tx_dma_deferred[tx_channel] = false;
+            }
+        }
+        if (mux_reg == 0 && (value & BIT(31))) {
+            uint32_t apb = s->apbdma_channels[mux_channel][0x18 / 4];
+            int tx_channel = mh2p_apbdma_apbif_tx_fifo(apb);
+
+            if ((value & BIT(28)) && tx_channel >= 0) {
+                if ((s->apbif_tx_dma_remaining[tx_channel] ||
+                     s->apbif_tx_dma_deferred[tx_channel]) &&
+                    s->apbif_tx_dma_channel[tx_channel] != mux_channel) {
+                    qemu_log_mask(LOG_GUEST_ERROR,
+                                  "mh2p: APBIF TX channel %d already has "
+                                  "pending DMA data\n", tx_channel);
+                    return MEMTX_ERROR;
+                }
+                if (!(s->apbdma_channels[mux_channel][0] & BIT(31))) {
+                    uint32_t address =
+                        s->apbdma_channels[mux_channel][0x10 / 4];
+                    uint32_t count =
+                        s->apbdma_channels[mux_channel][0x20 / 4];
+                    MemTxResult result;
+
+                    if ((address & 3) || (count & 3) || count > 0xfffc ||
+                        address < MH2P_RAM_BASE ||
+                        (uint64_t)address + count + 4 >
+                        MH2P_RAM_BASE + MACHINE(s)->ram_size) {
+                        qemu_log_mask(LOG_GUEST_ERROR,
+                                      "mh2p: invalid APB DMA TX channel %u "
+                                      "configuration: ahb 0x%08x count 0x%x\n",
+                                      mux_channel, address, count);
+                        return MEMTX_ERROR;
+                    }
+                    s->apbif_tx_dma_channel[tx_channel] = mux_channel;
+                    s->apbdma_channels[mux_channel][0x08 / 4] = 0;
+                    if (s->apbif_tx_valid[tx_channel] ||
+                        !(s->apbdma_general & BIT(31)) ||
+                        !(s->apbif_control[tx_channel] & BIT(31)) ||
+                        (s->apbdma_channels[mux_channel][0x0c / 4] &
+                         BIT(31))) {
+                        s->apbif_tx_dma_deferred[tx_channel] = true;
+                        s->apbif_tx_dma_deferred_address[tx_channel] = address;
+                        s->apbif_tx_dma_deferred_count[tx_channel] = count;
+                    } else {
+                        result = mh2p_apbdma_stage_tx(s, tx_channel, address);
+                        if (result != MEMTX_OK) {
+                            return result;
+                        }
+                        s->apbif_tx_dma_next[tx_channel] = address + 4;
+                        s->apbif_tx_dma_remaining[tx_channel] = count;
+                    }
+                    s->apbdma_eoc[mux_channel] =
+                        !count && !s->apbif_tx_dma_deferred[tx_channel];
+                    mh2p_apbdma_update_irq(s, mux_channel);
+                    if (!s->apbif_tx_dma_deferred[tx_channel]) {
+                        qemu_log_mask(LOG_UNIMP,
+                                      "mh2p: APB DMA channel %u staged TX "
+                                      "word 0x%08x for APBIF channel %d; "
+                                      "audio routing and clock are "
+                                      "unimplemented\n",
+                                      mux_channel,
+                                      s->apbif_tx_word[tx_channel],
+                                      tx_channel);
+                    }
+                }
+            } else if (!(value & BIT(28)) &&
+                       mh2p_apbdma_apbif_rx_fifo(apb)) {
+                if (!(s->apbdma_channels[mux_channel][0] & BIT(31))) {
+                    s->apbdma_rx_armed[mux_channel] = true;
+                    s->apbdma_rx_count[mux_channel] =
+                        s->apbdma_channels[mux_channel][0x20 / 4] & 0xfffc;
+                    s->apbdma_channels[mux_channel][0x08 / 4] = 0;
+                    qemu_log_mask(LOG_UNIMP, "mh2p: APB DMA channel %u "
+                                  "armed for APBIF receive without an input; "
+                                  "no samples or completion are generated\n",
+                                  mux_channel);
+                }
+            } else {
+                qemu_log_mask(LOG_UNIMP, "mh2p: APB DMA channel %u "
+                              "transfer is unimplemented: csr 0x%08" PRIx64
+                              " ahb 0x%08x apb 0x%08x count 0x%08x\n",
+                              mux_channel, value,
+                              s->apbdma_channels[mux_channel][0x10 / 4],
+                              apb,
+                              s->apbdma_channels[mux_channel][0x20 / 4]);
+                return MEMTX_ERROR;
+            }
+        }
+        s->apbdma_channels[mux_channel][mux_reg / 4] = value;
+        if (mux_reg == 0x0c && !(value & BIT(31))) {
+            int tx_channel = mh2p_apbdma_pending_tx_fifo(s, mux_channel);
+
+            if (tx_channel >= 0 &&
+                s->apbif_tx_dma_channel[tx_channel] == mux_channel) {
+                return mh2p_apbdma_refill_tx(s, tx_channel);
+            }
+        }
+        if (mux_reg == 0) {
+            mh2p_apbdma_update_irq(s, mux_channel);
+        }
+        return MEMTX_OK;
+    }
+    if (mh2p_axbar_route_decode(offset, size, &mux_channel, &mux_reg)) {
+        uint32_t route = value & (mux_reg ? 0x7ff : 0x1ffffff);
+
+        if (route && route != s->axbar_routes[mux_channel][mux_reg]) {
+            qemu_log_mask(LOG_UNIMP, "mh2p: AXBAR RX port %u route bank %u "
+                          "selects 0x%08x without sample transport\n",
+                          mux_channel, mux_reg, route);
+        }
+        s->axbar_routes[mux_channel][mux_reg] = route;
+        return MEMTX_OK;
+    }
+    if (offset == 0x103000b0) {
+        if (!(s->clock_gates[6] & BIT(11))) {
+            s->apbif_i2s_irq_mask = value & 0x7fff03ff;
+        }
+        return MEMTX_OK;
+    }
+    if (mh2p_audio_mux_decode(offset, size, &mux_type, &mux_channel,
+                              &mux_reg)) {
+        return mh2p_audio_mux_write(&s->audio_mux[mux_type][mux_channel],
+                                    mux_type, mux_channel, mux_reg, value);
+    }
+    if (offset >= 0x10307000 && offset < 0x10307600 && size == 4 &&
+        mh2p_afc_register_valid(offset & 0xff)) {
+        unsigned channel = (offset - 0x10307000) / 0x100;
+        unsigned reg = offset & 0xff;
+
+        if (reg == 0) {
+            if (value & BIT(0)) {
+                qemu_log_mask(LOG_UNIMP, "mh2p: AFC%u audio transfer "
+                              "is unimplemented\n", channel);
+                return MEMTX_ERROR;
+            }
+            s->afc_registers[channel][0] = value & BIT(31);
+        } else {
+            s->afc_registers[channel][reg / 4] = value;
+        }
+        return MEMTX_OK;
+    }
+    if (offset >= 0x10302000 && offset < 0x10302600 && size == 4 &&
+        mh2p_dam_register_valid(offset & 0x1ff)) {
+        unsigned channel = (offset - 0x10302000) / 0x200;
+        unsigned reg = offset & 0x1ff;
+
+        if (reg == 0 && (value & BIT(0)) &&
+            !(s->dam_registers[channel][0] & BIT(0))) {
+            qemu_log_mask(LOG_UNIMP, "mh2p: DAM%u output enabled "
+                          "without sample transport\n", channel);
+        }
+        if ((reg == 0x10 || reg == 0x20) && (value & BIT(0)) &&
+            !(s->dam_registers[channel][reg / 4] & BIT(0))) {
+            qemu_log_mask(LOG_UNIMP, "mh2p: DAM%u input enabled "
+                          "without an audio source\n", channel);
+        }
+        if (reg == 0xf8) {
+            if (value & BIT(13)) {
+                memset(s->dam_ram[channel], 0, sizeof(s->dam_ram[channel]));
+                s->dam_ram_address[channel] = 0;
+            } else {
+                s->dam_ram_address[channel] = value & 0x3f;
+            }
+            s->dam_registers[channel][reg / 4] =
+                (value & (BIT(14) | BIT(12))) | s->dam_ram_address[channel];
+            return MEMTX_OK;
+        }
+        if (reg == 0xfc) {
+            if (s->dam_registers[channel][0xf8 / 4] & BIT(14)) {
+                s->dam_ram[channel][s->dam_ram_address[channel]] = value;
+                if (s->dam_registers[channel][0xf8 / 4] & BIT(12)) {
+                    s->dam_ram_address[channel] =
+                        (s->dam_ram_address[channel] + 1) & 0x3f;
+                    s->dam_registers[channel][0xf8 / 4] =
+                        (s->dam_registers[channel][0xf8 / 4] & ~0x3f) |
+                        s->dam_ram_address[channel];
+                }
+            }
+            s->dam_registers[channel][reg / 4] = value;
+            return MEMTX_OK;
+        }
+        s->dam_registers[channel][reg / 4] =
+            reg == 0 ? (value & ~BIT(31)) :
+            reg == 0x0c ? (value & 0x3fff77fb) :
+            reg == 0x1c || reg == 0x2c ?
+            (value & 0x3fff77fb) | BIT(2) : value;
+        return MEMTX_OK;
+    }
+    if (i2s_channel >= 0) {
+        uint32_t mask;
+        unsigned reg = offset & 0xff;
+
+        if (mh2p_i2s_in_reset(s, i2s_channel)) {
+            return MEMTX_OK;
+        }
+        switch (reg) {
+        case 0x00:
+            if ((value & BIT(31)) &&
+                !(s->i2s_registers[i2s_channel][0] & BIT(31))) {
+                qemu_log_mask(LOG_UNIMP,
+                              "mh2p: I2S%d TX enabled without a sample "
+                              "transport or output\n", i2s_channel);
+            }
+            if ((value & BIT(30)) &&
+                !(s->i2s_registers[i2s_channel][0] & BIT(30))) {
+                qemu_log_mask(LOG_UNIMP,
+                              "mh2p: I2S%d RX enabled without an external "
+                              "audio input\n", i2s_channel);
+            }
+            mask = BIT(31) | BIT(30) | BIT(29) | BIT(27) | BIT(19) | (7 << 12) |
+                   BIT(10) | BIT(9) | BIT(8) | (3 << 4) | 7;
+            break;
+        case 0x04: mask = 0x17ff; break;
+        case 0x08: mask = 0x07ff07ff; break;
+        case 0x0c: mask = 0xff003777; break;
+        case 0x10: mask = 0x0f; break;
+        case 0x14: case 0x18: mask = 0x3fff77fb; break;
+        case 0x1c: mask = 0xc003ffff; break;
+        case 0x20: mask = 0xffff; break;
+        case 0x24: mask = 0x13; break;
+        case 0x64: mask = UINT32_MAX; break;
+        default: goto not_i2s_register;
+        }
+        s->i2s_registers[i2s_channel][reg / 4] =
+            (value & mask) | (reg == 0x14 ? BIT(2) : 0) |
+            (reg == 0x1c ? BIT(31) : 0);
+        return MEMTX_OK;
+    }
+not_i2s_register:
+    if (apbif_channel >= 0) {
+        switch (offset & 0x1f) {
+        case 0x00:
+        case 0x04:
+        case 0x14:
+        case 0x18:
+            if (s->clock_gates[6] & BIT(11)) {
+                return MEMTX_OK;
+            }
+            if ((offset & 0x1f) == 0x00) {
+                if ((value & BIT(31)) &&
+                    !(s->apbif_control[apbif_channel] & BIT(31))) {
+                    qemu_log_mask(LOG_UNIMP,
+                                  "mh2p: APBIF channel %d TX enabled "
+                                  "without sample transport\n",
+                                  apbif_channel);
+                }
+                if ((value & BIT(30)) &&
+                    !(s->apbif_control[apbif_channel] & BIT(30))) {
+                    qemu_log_mask(LOG_UNIMP,
+                                  "mh2p: APBIF channel %d RX enabled "
+                                  "without an input source\n",
+                                  apbif_channel);
+                }
+                s->apbif_control[apbif_channel] =
+                    value & 0xe0ffff77;
+                if (value & BIT(31)) {
+                    return mh2p_apbdma_refill_tx(s, apbif_channel);
+                }
+            } else if ((offset & 0x1f) == 0x04) {
+                if (value & BIT(31)) {
+                    s->apbif_tx_valid[apbif_channel] = false;
+                    s->apbif_tx_dma_remaining[apbif_channel] = 0;
+                    s->apbif_tx_dma_deferred[apbif_channel] = false;
+                }
+            } else {
+                bool rx = (offset & 0x1f) == 0x18;
+
+                s->apbif_cif[apbif_channel][rx] =
+                    (value & 0x3fff77fb) | (rx ? BIT(2) : 0);
+            }
+            return MEMTX_OK;
+        }
+    }
     if (offset >= 0x1000e700 && offset < 0x1000e740 && size == 4) {
         unsigned index = (offset - 0x1000e700) / 4;
 
@@ -1889,6 +2678,47 @@ static MemTxResult mh2p_boot_write_register(void *opaque, hwaddr offset,
         return MEMTX_OK;
     case 0x7000f40c:
         s->ahb_mem = value;
+        return MEMTX_OK;
+    case 0x60020000:
+        if (value & ~BIT(31)) {
+            break;
+        }
+        if (s->clock_gates[1] & BIT(2)) {
+            return MEMTX_OK;
+        }
+        s->apbdma_general = value;
+        if (value & BIT(31)) {
+            qemu_log_mask(LOG_UNIMP,
+                          "mh2p: APB DMA transfers other than APBIF TX "
+                          "staging remain unimplemented\n");
+            for (unsigned i = 0; i < ARRAY_SIZE(s->apbif_control); i++) {
+                MemTxResult result = mh2p_apbdma_refill_tx(s, i);
+
+                if (result != MEMTX_OK) {
+                    return result;
+                }
+            }
+        }
+        return MEMTX_OK;
+    case 0x60020020: /* APB DMA channel interrupt mask set */
+        if (!(s->clock_gates[1] & BIT(2))) {
+            s->apbdma_irq_mask |= value;
+            for (unsigned i = 0; i < 32; i++) {
+                if (value & BIT(i)) {
+                    mh2p_apbdma_update_irq(s, i);
+                }
+            }
+        }
+        return MEMTX_OK;
+    case 0x60020024: /* APB DMA channel interrupt mask clear */
+        if (!(s->clock_gates[1] & BIT(2))) {
+            s->apbdma_irq_mask &= ~value;
+            for (unsigned i = 0; i < 32; i++) {
+                if (value & BIT(i)) {
+                    mh2p_apbdma_update_irq(s, i);
+                }
+            }
+        }
         return MEMTX_OK;
     case 0x60006100 ... 0x600061fc:
         s->source_clocks[(offset - 0x6100) / 4] = value;
@@ -2437,7 +3267,8 @@ static bool mh2p_pcie_config_target(MH2PMachineState *s, hwaddr address,
         return false;
     }
     if (target & 1) {
-        if (!s->pcie_transport || *fpci > UINT32_MAX ||
+        if ((!s->pcie_transport && !mh2p_wifi_bar_hit(s, *fpci)) ||
+            *fpci > UINT32_MAX ||
             size - 1 > UINT32_MAX - *fpci) {
             return false;
         }
@@ -2694,6 +3525,29 @@ static void mh2p_reset(void *opaque)
     s->pll_e_aux = 0;
     s->pll_e_hw_enabled = false;
     s->ahb_mem = 0;
+    for (unsigned i = 0; i < ARRAY_SIZE(s->apbdma_eoc); i++) {
+        qemu_set_irq(s->legacy_irq[i < 16 ? 104 + i : 112 + i], 0);
+    }
+    s->apbdma_general = 0;
+    s->apbdma_irq_mask = 0;
+    memset(s->apbdma_channels, 0, sizeof(s->apbdma_channels));
+    memset(s->apbdma_eoc, 0, sizeof(s->apbdma_eoc));
+    memset(s->apbdma_rx_armed, 0, sizeof(s->apbdma_rx_armed));
+    memset(s->apbdma_rx_count, 0, sizeof(s->apbdma_rx_count));
+    mh2p_reset_apbif(s);
+    memset(s->axbar_routes, 0, sizeof(s->axbar_routes));
+    for (unsigned type = 0; type < ARRAY_SIZE(s->audio_mux); type++) {
+        for (unsigned i = 0; i < ARRAY_SIZE(s->audio_mux[type]); i++) {
+            mh2p_reset_audio_mux(s, type, i);
+        }
+    }
+    memset(s->afc_registers, 0, sizeof(s->afc_registers));
+    for (unsigned i = 0; i < ARRAY_SIZE(s->dam_registers); i++) {
+        mh2p_reset_dam(s, i);
+    }
+    for (unsigned i = 0; i < ARRAY_SIZE(s->i2s_registers); i++) {
+        mh2p_reset_i2s(s, i);
+    }
     s->pmc_control = 0;
     s->pmc_sec_disable2 = 0;
     s->secure_boot_csr = 0;

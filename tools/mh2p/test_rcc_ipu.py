@@ -160,7 +160,8 @@ class RccIPUTests(unittest.TestCase):
         addresses = [0x48460044 + i * 0x4000 for i in range(8)]
         for enabled, value, size, succeeds in (
                 (False, 0, 4, False), (True, 0, 4, True),
-                (True, 1, 4, False), (True, 0x1f1f, 4, False),
+                (True, 1, 4, True), (True, 0x1f1f, 4, True),
+                (True, 0x20, 4, False),
                 (True, 0, 2, False)):
             with self.subTest(enabled=enabled, value=value, size=size):
                 host = ArmProgram()
@@ -206,8 +207,14 @@ class RccIPUTests(unittest.TestCase):
                         vm.cmd("stop")
                         memory = vm.cmd("human-monitor-command",
                                         command_line="xp /3wx 0x80103000")
-                    self.assertIn("0x00000000", memory)
+                        if enabled:
+                            for instance in range(len(addresses)):
+                                self.assertEqual(vm.cmd(
+                                    "qom-get", path="/machine",
+                                    property=f"mcasp{instance + 1}-reset-request"),
+                                    value if succeeds else 0)
                     words = memory.split(":")[-1].split()
+                    self.assertEqual(words[0], "0x00000000")
                     self.assertEqual(words[1], "0x12345678" if enabled
                                      else "0x00000000")
                     self.assertEqual(words[2], "0x00000000" if succeeds
@@ -215,9 +222,15 @@ class RccIPUTests(unittest.TestCase):
                     diagnostics = (root / "unimplemented.log").read_text()
                     if succeeds:
                         self.assertNotIn("unsupported", diagnostics)
+                        if value:
+                            self.assertIn(
+                                "cannot synchronize: serial clocks "
+                                "are not connected", diagnostics)
                     else:
-                        self.assertIn("unsupported write at 0x48460044",
-                                      diagnostics)
+                        operation = ("McASP1 write" if enabled and size == 4
+                                     else "write")
+                        self.assertIn(
+                            f"unsupported {operation} at 0x48460044", diagnostics)
 
     def test_original_most_thumb_clock_store_does_not_data_abort(self):
         host = ArmProgram()
@@ -705,6 +718,9 @@ class RccIPUTests(unittest.TestCase):
                             struct.unpack("<I", word.read_bytes())[0], value)
 
     def test_power_task_dormant_clocks(self):
+        handoff_clocks = {
+            0x4a005550, 0x4a009860, 0x4a009868, 0x4a009904, 0x4a009890,
+        }
         registers = (
             (0x4a005234, 5), (0x4a0052a8, 5), (0x4a0052d8, 5),
             (0x4a008180, 5), (0x4a0051a0, 5), (0x4a0051e0, 5),
@@ -721,6 +737,8 @@ class RccIPUTests(unittest.TestCase):
         )
         for address, reset in registers:
             with self.subTest(address=hex(address)):
+                # Direct QNX entry inherits these clocks from the IPL.
+                initial = 0x0d000002 if address in handoff_clocks else reset
                 program = ThumbProgram()
                 result = 0x9bcf0000
                 program.write(0x40000800, 0x48000000)
@@ -737,7 +755,7 @@ class RccIPUTests(unittest.TestCase):
                 program.emit(0x6001)
                 program.write(result + 28, 0x13579bdf)
                 self.run_mmu_fixture(program.elf(), bytes(4), (
-                    reset, 5 if reset == 5 else reset & 0x70000, reset),
+                    initial, 5 if reset == 5 else reset & 0x70000, reset),
                     power_clocks=True)
 
     def test_pcie_phy_output_clock_gates(self):

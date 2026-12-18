@@ -467,6 +467,13 @@ if dbus_display
   qtests += {'dbus-display-test': [dbus_display1, gio]}
 endif
 
+if config_all_devices.has_key('CONFIG_MH2P_RCC')
+  mh2p_dsp_reset_backend = shared_module(
+    'mh2p-dsp-reset-backend', 'mh2p-dsp-reset-backend.c',
+    dependencies: [glib], link_args: meson.get_compiler('c').get_supported_link_arguments(
+      ['-shared', '-fPIC']), build_by_default: true)
+endif
+
 qtest_executables = {}
 foreach dir : target_dirs
   if not dir.endswith('-softmmu')
@@ -497,6 +504,11 @@ foreach dir : target_dirs
   endif
 
   qtest_env.set('PYTHON', python.full_path())
+  if target_base == 'arm' and config_all_devices.has_key('CONFIG_MH2P_RCC')
+    qtest_env.set('MH2P_TEST_DSP_RESET_BACKEND',
+                  mh2p_dsp_reset_backend.full_path())
+    test_deps += [mh2p_dsp_reset_backend]
+  endif
 
   foreach test : target_qtests
     # Executables are shared across targets, declare them only the first time we

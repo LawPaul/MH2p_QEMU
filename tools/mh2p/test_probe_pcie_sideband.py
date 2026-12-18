@@ -1225,6 +1225,20 @@ class PairedProbeTests(unittest.TestCase):
             self.assertTrue(all(call.args[0].startswith("readl ")
                                 for call in qtest.cmd.call_args_list))
 
+    def test_network_evidence_uses_actual_subnet_broadcast(self):
+        for name, address, broadcast in (
+                ("bcm0", "10.174.189.1", "10.174.189.255"),
+                ("bcm1", "10.173.189.1", "10.173.189.255")):
+            interface = (
+                f"{name}: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX> mtu 1500\n"
+                f"\tinet {address} netmask 0xffffff00 broadcast {broadcast}\n"
+            ).encode()
+            probe.verify_interface(interface, name, address)
+            with self.assertRaises(RuntimeError):
+                probe.verify_interface(
+                    interface.replace(broadcast.encode(), b"10.0.0.255"),
+                    name, address)
+
     def test_network_evidence_rejects_missing_flags_address_or_replies(self):
         interface = (
             b"mmx0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX> mtu 1500\n"

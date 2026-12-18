@@ -17,6 +17,7 @@ static struct { u32 egl_context; void *egl_draw; } record = {1, NULL};
 static unsigned opcode, action, part, commands[7], fault;
 static unsigned acquired, released, retained, freed, opens, closes;
 static unsigned reads, maps, unmaps;
+static u32 pixmap_format = 0x20105321;
 static unsigned char native_pixels[16], host_pixels[16];
 enum {
     BAD_PIXMAP = 1, BAD_BUFFER, BAD_ACQUIRE, BAD_FORMAT, BAD_BOUNDS,
@@ -128,7 +129,7 @@ static int acquire(struct ScreenSurface *s, void *image)
     acquired++;
     *s = (struct ScreenSurface) {
         .width = 2, .height = 2, .pitch = 8, .memory = 1, .layout = 3,
-        .format = fault == BAD_FORMAT ? 0 : 0x20105321,
+        .format = fault == BAD_FORMAT ? 0 : pixmap_format,
         .offset = fault == BAD_BOUNDS ? 1 : 0,
     };
     return 0;
@@ -482,6 +483,53 @@ int main(void)
     assert(screen_image_surface_release(drawable));
     assert(native_window_destroy(drawable));
     assert(!screen_images_live() && retained == freed && opens == closes);
+    for (unsigned fast = 0; fast < 2; fast++) {
+        pixmap_format = 0x2010d121;
+        if (fast) {
+            setenv("GLBRIDGE_FAST_SURFACES", "1", 1);
+            setenv("GLBRIDGE_FAST_PUBLISH", "1", 1);
+        }
+        record.egl_context = 1;
+        image = eglCreateImageKHR(d, NULL, 0x30b0, p, NULL);
+        assert(image);
+        image->surface.layout = 1;
+        for (unsigned at = 0; at < 16; at++) native_pixels[at] = at * 7;
+        bulk = (unsigned char *)bulk_window;
+        bulk_size = sizeof(bulk_window);
+        bridge = (unsigned char *)registers;
+        offsets_valid = 1;
+        registers[10] = registers[12] = 0;
+        native_texture_bind(0xde1, 23);
+        assert(screen_image_bind(0xde1, image));
+        for (unsigned at = 0; at < 16; at += 4) {
+            assert(host_pixels[at] == native_pixels[at + 2]);
+            assert(host_pixels[at + 1] == native_pixels[at + 1]);
+            assert(host_pixels[at + 2] == native_pixels[at]);
+            assert(host_pixels[at + 3] == native_pixels[at + 3]);
+        }
+        for (unsigned at = 0; at < 16; at++) host_pixels[at] = 255 - at * 5;
+        image->dirty = 1;
+        assert(screen_image_finish() && !image->dirty);
+        for (unsigned at = 0; at < 16; at += 4) {
+            assert(native_pixels[at] == host_pixels[at + 2]);
+            assert(native_pixels[at + 1] == host_pixels[at + 1]);
+            assert(native_pixels[at + 2] == host_pixels[at]);
+            assert(native_pixels[at + 3] == host_pixels[at + 3]);
+        }
+        assert(!memcmp(image->cached, host_pixels, 16));
+        assert(!registers[10] && !registers[12]);
+        u32 texture = 23;
+        assert(eglDestroyImageKHR(d, image));
+        assert(screen_image_delete(0, 1, &texture, 1));
+        assert(!screen_images_live() && retained == freed && opens == closes);
+        bulk = NULL;
+        bridge = NULL;
+        offsets_valid = 0;
+        unsetenv("GLBRIDGE_FAST_PUBLISH");
+        unsetenv("GLBRIDGE_FAST_SURFACES");
+    }
+    pixmap_format = 0x20105321;
+    record.egl_context = 0;
     screen_image_unit = 7;
     screen_image_reset();
     assert(!screen_image_unit && !screen_image_bound[0][0]);

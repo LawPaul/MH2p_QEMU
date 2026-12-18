@@ -12,6 +12,7 @@ from unittest.mock import patch
 from hmi_readiness import (display_wait_command, main,
                            verify_native_dsp_watchdogs,
                            verify_native_m4_watchdogs,
+                           verify_native_mmx_watchdogs,
                            verify_native_rcc_audio,
                            verify_original_hmi_display)
 
@@ -20,6 +21,42 @@ VALID = (
     b"Jan 01 00:04:28    5 10203     1 [268210] 00:04:28.210 "
     b"DEBUG <Fw.Display>         waitForDSIDisplayManagement: succeeded!\r\n")
 TIMEOUT = b"NATIVE_HMI_DISPLAY_WAIT_TIMEOUT\r\n"
+SLOG_PREFIX = b"Jan 01 00:00:03    4    42     0 "
+
+
+class MmxWatchdogTests(unittest.TestCase):
+    RESET = b"[OOC:WTD:ERR] Request System Reset: service manager alive timeout"
+    BUNDLE = (b"Jan 01 00:06:33    5 10203     1 [393220] 00:06:33.220 "
+              b'ERROR <Fw.Error> WatchDog "Start of bundle timed out: '
+              b'InitSystem" timed out')
+
+    def test_native_records_are_rejected(self):
+        for event in (self.RESET, self.BUNDLE):
+            for newline in (b"\n", b"\r\n", b"\r\r\n"):
+                with self.subTest(event=event, newline=newline), \
+                        self.assertRaisesRegex(RuntimeError, "Native MMX watchdog"):
+                    verify_native_mmx_watchdogs(event + newline)
+
+    def test_warning_and_shell_echo_are_not_failures(self):
+        verify_native_mmx_watchdogs(
+            b"# echo '" + self.RESET + b"'\r\n" +
+            self.BUNDLE.replace(b"ERROR", b"DEBUG") + b"\r\n" +
+            b"[OOC:WTD:INF] service manager alive\r\n")
+
+    def test_cli_mmx_failure_overrides_display_success(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            display = root / "display.log"
+            mmx = root / "mmx.log"
+            display.write_bytes(VALID)
+            mmx.write_bytes(self.RESET + b"\n")
+            with patch.object(sys, "argv", [
+                    "hmi_readiness", str(display), "--mmx-watchdog-log", str(mmx)
+                    ]), redirect_stderr(io.StringIO()) as stderr, \
+                    self.assertRaises(SystemExit) as error:
+                main()
+            self.assertEqual(error.exception.code, 1)
+            self.assertIn("Native MMX watchdog failure", stderr.getvalue())
 
 
 class DspWatchdogTests(unittest.TestCase):
@@ -50,6 +87,9 @@ class DspWatchdogTests(unittest.TestCase):
     def test_cli_audio_failure_overrides_display_success(self):
         for record, message in (
                 (self.RESET, "Native DSP watchdog reset"),
+                (b"[SigHand] 144.116  CATCH the SIGNAL = SIGWD. "
+                 b"pid = 221206, tid = 2 DIRANA3_APP",
+                 "Native RCC thread watchdog signal"),
                 (b"[PMR_RBT] 314234 - Process shutdown is done...",
                  "Native RCC ProcessManager shutdown")):
             with self.subTest(message=message), \
@@ -70,6 +110,66 @@ class DspWatchdogTests(unittest.TestCase):
 
 
 class AudioLifecycleTests(unittest.TestCase):
+    SIGWD = (b"[SigHand] 144.116  CATCH the SIGNAL = SIGWD. "
+             b"pid = 221206, tid = 2 DIRANA3_APP")
+    THREAD_ERROR = (b"[TWD_MON] 161.043  <Error>PName:SYS_LINK "
+                    b"TName:SLK_CYC StTid:7 EnTid:0")
+
+    def test_slog_header_does_not_hide_watchdog_failures(self):
+        for record, message in (
+                (DspWatchdogTests.RESET, "DSP watchdog reset at 74.174"),
+                (self.SIGWD, "thread watchdog signal at 144.116"),
+                (self.THREAD_ERROR, "thread watchdog error at 161.043"),
+                (b"[PMR_RBT] 314234 - Process shutdown is done...",
+                 "ProcessManager shutdown at tick 314234")):
+            with self.subTest(record=record), \
+                    self.assertRaisesRegex(RuntimeError, message):
+                verify_native_rcc_audio(SLOG_PREFIX + record + b"\r\n")
+        with self.assertRaisesRegex(RuntimeError, "DSP watchdog reset at 74.174"):
+            verify_native_dsp_watchdogs(SLOG_PREFIX + DspWatchdogTests.RESET + b"\n")
+
+    def test_slog_echoes_and_warnings_are_not_failures(self):
+        verify_native_rcc_audio(
+            SLOG_PREFIX + b"echo '" + self.SIGWD + b"'\r\n" +
+            SLOG_PREFIX + self.THREAD_ERROR.replace(b"<Error>", b"<Warning>") +
+            b"\r\n")
+
+    def test_native_thread_watchdog_signal_is_rejected(self):
+        for prefix in (b"", b"\r", b"# ", b"\r# "):
+            for newline in (b"\n", b"\r\n", b"\r\r\n"):
+                with self.subTest(prefix=prefix, newline=newline), \
+                        self.assertRaisesRegex(
+                            RuntimeError, "thread watchdog signal at 144.116"):
+                    verify_native_rcc_audio(prefix + self.SIGWD + newline)
+
+    def test_native_thread_watchdog_error_is_rejected(self):
+        for prefix in (b"", b"\r", b"# ", b"\r# ", b"k"):
+            for newline in (b"\n", b"\r\n", b"\r\r\n"):
+                with self.subTest(prefix=prefix, newline=newline), \
+                        self.assertRaisesRegex(
+                            RuntimeError,
+                            "thread watchdog error at 161.043 seconds: "
+                            "SYS_LINK/SLK_CYC"):
+                    verify_native_rcc_audio(prefix + self.THREAD_ERROR + newline)
+
+    def test_interleaved_historical_first_thread_error(self):
+        with self.assertRaisesRegex(
+                RuntimeError,
+                "thread watchdog error at 144.110 seconds: DIRANA3_APP/SND_MON"):
+            verify_native_rcc_audio(
+                b"k[TWD_MON] 144.110  <Error>PName:DIRANA3_APP "
+                b"TName:SND_MON StTid:3 EnTid:3\r\n"
+                + self.THREAD_ERROR + b"\r\n")
+
+    def test_first_audio_lifecycle_failure_is_reported(self):
+        reset = DspWatchdogTests.RESET
+        for records, message in (
+                (self.SIGWD + b"\n" + reset, "thread watchdog signal at 144.116"),
+                (reset + b"\n" + self.SIGWD, "DSP watchdog reset at 74.174")):
+            with self.subTest(message=message), \
+                    self.assertRaisesRegex(RuntimeError, message):
+                verify_native_rcc_audio(records + b"\n")
+
     def test_completed_shutdown_rejected_despite_subsequent_startup(self):
         for prefix in (b"", b"# "):
             for newline in (b"\n", b"\r\n", b"\r\r\n"):
@@ -87,7 +187,11 @@ class AudioLifecycleTests(unittest.TestCase):
         verify_native_rcc_audio(
             b"4100 ./usr/bin/ProcessManager\r\n"
             b"[CAR_MAS] 10.646  Startup event sent to ProcessManager\r\n"
-            b"# echo '[PMR_RBT] 314234 - Process shutdown is done...'\r\n")
+            b"# echo '[PMR_RBT] 314234 - Process shutdown is done...'\r\n"
+            b"# echo '" + self.SIGWD + b"'\r\n"
+            b"# echo '" + self.THREAD_ERROR + b"'\r\n"
+            b"[TWD_MON] 161.043  <Warning>PName:SYS_LINK "
+            b"TName:SLK_CYC StTid:7 EnTid:0\r\n")
 
 
 class M4WatchdogTests(unittest.TestCase):
@@ -98,6 +202,7 @@ class M4WatchdogTests(unittest.TestCase):
             b"[M4PW]J6 WD reset req Id:0x12.Audio Control",
             b"[MAWD] Enter infinity loop",
             b"[MAWD] M4 Application WatchDog Failed",
+            b"[MIWD] Timeout(784271:0009041e:0009ac83)",
         )
         for event in events:
             for newline in (b"\n", b"\r\n", b"\r\r\n"):
@@ -112,6 +217,9 @@ class M4WatchdogTests(unittest.TestCase):
             b"\r0000021978  [UARTP_C]UartP receive watchdog status, 1.\n"
             b"\r0000021978  [UARTP_C]Rcv watchdog status from M4 Power. "
             b"WatchdogStatus: 01\n"
+            b"\r0000006963  [MIWD] 1st(709433:0009f3ae:0009f3ab)\n"
+            b"\r0000006983  [MIWD] 2nd(747833:0009041e:0009ac83)\n"
+            b"\r0000007026  [MIWD] Hwi ISR Table\n"
             b"# grep '[IPC WD] REBOOT ! ! !' /tmp/log\n")
         verify_native_m4_watchdogs(b"")
 
@@ -185,10 +293,36 @@ class DisplayReadinessTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "initialization failed"):
             verify_original_hmi_display(captured)
 
+    def test_core_bundle_failure_stops_poll_without_waiting_for_timeout(self):
+        failed = (b"00:01:48.010 ERROR <Fw.Startup> "
+                  b"Start of Bundle ATIPHMIPAG2p failed!\r\n")
+        for slog in (False, True):
+            with self.subTest(slog=slog):
+                captured, ticks = self.observe(failed, slog=slog)
+                self.assertEqual(ticks, 0)
+                self.assertNotIn(TIMEOUT.strip(), captured)
+                for evidence in (captured, VALID + captured, captured + VALID):
+                    with self.assertRaisesRegex(
+                            RuntimeError, "ATIPHMIPAG2p failed to start"):
+                        verify_original_hmi_display(evidence)
+        captured, ticks = self.observe(VALID, slog=True, stdout=failed)
+        self.assertEqual(ticks, 0)
+        with self.assertRaisesRegex(RuntimeError, "ATIPHMIPAG2p failed to start"):
+            verify_original_hmi_display(captured)
+
+    def test_other_bundle_failure_does_not_replace_display_wait(self):
+        failed = (b"00:01:48.010 ERROR <Fw.Startup> "
+                  b"Start of Bundle OptionalAddon failed!\r\n")
+        captured, ticks = self.observe(failed)
+        self.assertEqual(ticks, 3)
+        with self.assertRaisesRegex(RuntimeError, "timed out"):
+            verify_original_hmi_display(captured)
+
     def test_echoed_command_contains_no_success_literal(self):
         for slog in (False, True):
             command = display_wait_command(slog=slog)
             self.assertNotIn("waitForDSIDisplayManagement: succeeded!", command)
+            self.assertNotIn("Start of Bundle ATIPHMIPAG2p failed!", command)
             self.assertNotIn("\r", command)
             self.assertNotIn("\n", command)
             with self.assertRaises(RuntimeError):
@@ -205,7 +339,8 @@ class DisplayReadinessTests(unittest.TestCase):
             with self.subTest(slog=slog), self.assertRaises(ValueError):
                 display_wait_command(slog=slog)
 
-    def observe(self, initial, delayed=False, *, slog=False, slog_status=0):
+    def observe(self, initial, delayed=False, *, slog=False, slog_status=0,
+                stdout=None):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "hmi 'quoted' log"
             path.write_bytes(initial)
@@ -213,7 +348,8 @@ class DisplayReadinessTests(unittest.TestCase):
             if slog:
                 source = Path(temporary) / "native slog"
                 source.write_bytes(initial)
-                path.write_bytes(b"JVM stdout without display initialization\n")
+                path.write_bytes(stdout if stdout is not None else
+                                 b"JVM stdout without display initialization\n")
             ticks = Path(temporary) / "ticks"
             stubs = "netstat() { :; }; pidin() { :; }; ticks=0; "
             if slog:

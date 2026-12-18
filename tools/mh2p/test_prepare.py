@@ -86,6 +86,23 @@ class PrepareTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "directory entry"):
             prepare.diagnostic_shell(image, 264)
 
+    def test_shell_priority_preserves_checksum_and_other_bytes(self):
+        image = fixture()
+        for priority in (1, 30, 63):
+            with self.subTest(priority=priority):
+                modified, info = prepare.diagnostic_shell(image, 264, priority=priority)
+                self.assertIn(f"exec on -p {priority} /bin/ksh -i\n".encode(), modified)
+                self.assertEqual(prepare.decode_loadimg(wrap(modified))[0], modified)
+                self.assertEqual(modified[:info["offset"]], image[:info["offset"]])
+                end = info["offset"] + info["size"]
+                self.assertEqual(modified[end:info["checksum_offset"]],
+                                 image[end:info["checksum_offset"]])
+
+    def test_shell_priority_rejects_invalid_values(self):
+        for priority in (True, False, 0, -1, 64, 30.0, "30"):
+            with self.subTest(priority=priority), self.assertRaisesRegex(ValueError, "priority"):
+                prepare.diagnostic_shell(fixture(), 264, priority=priority)
+
     def test_prepare_pins_inputs_and_refuses_overwrite(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

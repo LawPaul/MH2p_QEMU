@@ -8,7 +8,9 @@
 #include "hw/core/sysbus.h"
 
 DeviceState *mh2p_rcc_dsp_create(Object *owner, DeviceState *mmu[2],
-                                const char *backend);
+                                const char *backend,
+                                void (*reset_complete)(void *opaque),
+                                void *reset_opaque);
 uint32_t mh2p_rcc_dsp_control(DeviceState *dev, uint32_t reset,
                              bool clock_running, uint32_t vector);
 MemTxResult mh2p_rcc_dsp_dma_read(DeviceState *dev, uint32_t address,

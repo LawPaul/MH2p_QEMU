@@ -5,16 +5,53 @@ import json
 import socket
 import subprocess
 import re
+import shlex
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from hmi_diagnosis import (
     DiagnosisError, HmiDiagnosis, UNIT_GETTERS, is_read_only_command,
-    listener_wait_command, main)
+    listener_wait_command, persistent_diagnosis_command, main)
 
 
 class HmiDiagnosisTests(unittest.TestCase):
+    def test_persistent_reply_keeps_marker_and_value_in_one_printf(self):
+        shell = shlex.split(persistent_diagnosis_command("getbundles"))[2]
+        # Console process notices during cat must precede the complete frame.
+        start = shell.index("reply=$(cat ")
+        end = shell.index("; exit $?;", start)
+        emit = shell[start:end]
+        setup = (
+            "cat() { printf '[pfsn] New PID=123\\n' >&2; "
+            "printf 'response_getbundlesAppSettings,164,\\n'; }; ")
+        result = subprocess.run(
+            ["sh", "-c", setup + emit], text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=5)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout,
+                         "[pfsn] New PID=123\n\n"
+                         "DEVELOPMENT_DIAG_REPLY:response_getbundlesAppSettings,164,\n")
+        failed = subprocess.run(
+            ["sh", "-c", "cat() { echo READ_FAILED >&2; return 1; }; " + emit],
+            text=True, capture_output=True, timeout=5)
+        self.assertEqual(failed.returncode, 1)
+        self.assertNotIn("DEVELOPMENT_DIAG_REPLY", failed.stdout)
+        self.assertIn("READ_FAILED", failed.stderr)
+
+    def test_persistent_request_quotes_one_line_and_preserves_bounds(self):
+        value = "getvalue,0,a'quoted;value"
+        shell = shlex.split(persistent_diagnosis_command(value))[2]
+        self.assertIn(shlex.quote(value), shell)
+        self.assertIn('kill -0 "$DIAGNOSIS_PID"', shell)
+        self.assertIn("waitfor /tmp/mh2p-diagnosis-response.ready 10", shell)
+        parsed = subprocess.run(["sh", "-n"], input=shell,
+                                text=True, capture_output=True)
+        self.assertEqual(parsed.returncode, 0, parsed.stderr)
+        for invalid in ("", "getapps\n", "getapps\r", None):
+            with self.subTest(invalid=invalid), self.assertRaises(DiagnosisError):
+                persistent_diagnosis_command(invalid)
+
     def test_listener_wait_is_bounded_and_matches_local_tcp_listener_only(self):
         command = listener_wait_command()
         self.assertIn('"$n" -lt 120', command)
@@ -68,9 +105,14 @@ class HmiDiagnosisTests(unittest.TestCase):
 
     def test_read_only_surface_includes_bundle_inventory_but_not_commands(self):
         for command in ("getapps", "getbundles", "getcommands,101", "getkeys,32",
+                        "getmodelvalue,0,367", "getmodelvalue,3,100000",
+                        "getvalue,103,SM-0_statistics",
                         "getbundleinfo,123", "getvalue,102,getCurrentScreenData"):
             self.assertTrue(is_read_only_command(command), command)
         for command in ("getbundles\n", "getapps;anything", "getbundleinfo,1000",
+                        "getmodel,0,367", "getmodelvalue,-1,367",
+                        "getmodelvalue,0,367\n", "getmodelvalue,0,367,1",
+                        "getmodelvalue,0,100000000",
                         "getvalue,32,Configuration\n", "", None,
                         "processcommand,101,cmdStartApp,TerminalMode",
                         "processcommand,101,cmdChangeToApp,32"):
@@ -115,6 +157,28 @@ class HmiDiagnosisTests(unittest.TestCase):
                 self.assertEqual(
                     self.server.recv(4096),
                     f"processcommand,102,{method},1919,719\n".encode())
+
+    def test_model_uses_original_wire_name_and_preserves_choice_status(self):
+        diagnosis = self.connect()
+        reply = ("response_getmodelvalue===== HMITerminal.MAIN ====="
+                 "<newline>ModelID: 509<newline>status: 0<newline>value: 0<newline>")
+        self.server.sendall((reply + "\n").encode())
+        self.assertEqual(diagnosis.model(0, 509), reply)
+        self.assertEqual(self.server.recv(4096), b"getmodelvalue,0,509\n")
+
+    def test_model_rejects_invalid_ids_before_sending(self):
+        diagnosis = self.connect()
+        for app_id, model_id in ((True, 367), (0, -1), ("0", 367),
+                                 (0, 100000000), (0, "367\n")):
+            with self.subTest(app_id=app_id, model_id=model_id):
+                with self.assertRaises(ValueError):
+                    diagnosis.model(app_id, model_id)
+
+    def test_model_failure_is_not_a_ready_choice(self):
+        diagnosis = self.connect()
+        self.server.sendall(b"response_error\n")
+        with self.assertRaises(DiagnosisError):
+            diagnosis.model(0, 509)
 
     def test_units_reads_all_original_settings_and_preserves_view_options(self):
         diagnosis = self.connect()

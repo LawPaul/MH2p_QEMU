@@ -200,6 +200,12 @@ int64_t qemu_clock_deadline_ns_all(QEMUClockType type, int attr_mask);
  */
 void qemu_clock_notify(QEMUClockType type);
 
+/*
+ * Notify the default list and lists with an expired timer.  The caller must
+ * hold the BQL, as for qemu_clock_deadline_ns_all().
+ */
+void qemu_clock_notify_expired(QEMUClockType type);
+
 /**
  * qemu_clock_enable:
  * @type: the clock type

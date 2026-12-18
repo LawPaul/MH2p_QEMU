@@ -210,6 +210,7 @@ static void tcg_accel_ops_init(AccelClass *ac)
         ops->kick_vcpu_thread = rr_kick_vcpu_thread;
 
         if (icount_enabled()) {
+            icount_timer_notify_init();
             ops->handle_interrupt = icount_handle_interrupt;
             ops->get_virtual_clock = icount_get;
             ops->get_elapsed_ticks = icount_get;

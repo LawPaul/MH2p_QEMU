@@ -4,6 +4,7 @@
 import argparse
 import json
 import re
+import shlex
 import socket
 
 
@@ -27,7 +28,8 @@ class DiagnosisError(RuntimeError):
 def is_read_only_command(command):
     return isinstance(command, str) and re.fullmatch(
         r"getapps|getbundles|getcommands,[0-9]{1,8}|getkeys,[0-9]{1,8}|"
-        r"getbundleinfo,[0-9]{1,3}|getvalue,[0-9]{1,8},[A-Za-z0-9_]+",
+        r"getmodelvalue,[0-9]{1,8},[0-9]{1,8}|"
+        r"getbundleinfo,[0-9]{1,3}|getvalue,[0-9]{1,8},[A-Za-z0-9_-]+",
         command) is not None
 
 
@@ -54,6 +56,24 @@ def original_getter_failed(reply):
     return value.startswith("Exception occured in ") or re.fullmatch(
         r"(?:[A-Za-z_$][\w$]*\.)+[A-Za-z_$][\w$]*(?:Exception|Error)(?::.*)?",
         value, re.DOTALL) is not None
+
+
+def persistent_diagnosis_command(command):
+    if not isinstance(command, str) or not command or "\n" in command or "\r" in command:
+        raise DiagnosisError("Diagnosis command must be one nonempty line")
+    shell = (
+        'if ! kill -0 "$DIAGNOSIS_PID"; then '
+        "cat /tmp/persistent-diagnosis.log; exit 1; fi; "
+        "rm -f /tmp/mh2p-diagnosis-response.ready "
+        "/tmp/mh2p-diagnosis-response; "
+        "printf '%s\\n' " + shlex.quote(command) +
+        " >/tmp/mh2p-diagnosis-request && "
+        ": >/tmp/mh2p-diagnosis-request.ready || exit 1; "
+        "if waitfor /tmp/mh2p-diagnosis-response.ready 10; then "
+        "reply=$(cat /tmp/mh2p-diagnosis-response) || exit 1; "
+        "printf '\\nDEVELOPMENT_DIAG_REPLY:%s\\n' \"$reply\"; exit $?; fi; "
+        "cat /tmp/persistent-diagnosis.log; exit 1")
+    return "sh -c " + shlex.quote(shell)
 
 
 class HmiDiagnosis:
@@ -97,6 +117,14 @@ class HmiDiagnosis:
     def commands(self):
         return self.request("getcommands,102", "response_getcommands",
                             appended_value=True)
+
+    def model(self, app_id, model_id):
+        if any(type(value) is not int or not 0 <= value < 100000000
+               for value in (app_id, model_id)):
+            raise ValueError("Model diagnosis requires bounded integer IDs")
+        return self.request(
+            f"getmodelvalue,{app_id},{model_id}",
+            "response_getmodelvalue", appended_value=True)
 
     def units(self):
         return {

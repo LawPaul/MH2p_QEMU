@@ -28,6 +28,7 @@
 #include "exec/icount.h"
 #include "qemu/main-loop.h"
 #include "qemu/guest-random.h"
+#include "qemu/error-report.h"
 #include "hw/core/cpu.h"
 
 #include "tcg-accel-ops.h"
@@ -66,10 +67,32 @@ static int64_t icount_get_limit(void)
     }
 }
 
+static bool selective_timer_notify;
+
+void icount_timer_notify_init(void)
+{
+    const char *option = g_getenv("MH2P_EXPERIMENTAL_TIMER_NOTIFY");
+
+    if (option && strcmp(option, "0") && strcmp(option, "1")) {
+        error_report("MH2P_EXPERIMENTAL_TIMER_NOTIFY must be 0 or 1");
+        exit(EXIT_FAILURE);
+    }
+    selective_timer_notify = option && !strcmp(option, "1");
+    if (selective_timer_notify && replay_mode != REPLAY_MODE_NONE) {
+        error_report("MH2P_EXPERIMENTAL_TIMER_NOTIFY is incompatible "
+                     "with record/replay");
+        exit(EXIT_FAILURE);
+    }
+}
+
 static void icount_notify_aio_contexts(void)
 {
     /* Wake up other AioContexts.  */
-    qemu_clock_notify(QEMU_CLOCK_VIRTUAL);
+    if (selective_timer_notify) {
+        qemu_clock_notify_expired(QEMU_CLOCK_VIRTUAL);
+    } else {
+        qemu_clock_notify(QEMU_CLOCK_VIRTUAL);
+    }
     qemu_clock_run_timers(QEMU_CLOCK_VIRTUAL);
 }
 
